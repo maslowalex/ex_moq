@@ -302,6 +302,80 @@ defmodule ExMoQ.NativeTest do
     :ok = Native.close_session(pub_session)
   end
 
+  describe "watch_announces" do
+    test "reports the announce of a broadcast and its end", %{broadcast: broadcast, relay: relay} do
+      {pub_session, sub_session} = connect_pair(relay)
+      {:ok, watcher} = Native.watch_announces(sub_session, self())
+
+      {:ok, producer} = Native.create_broadcast_producer(pub_session, broadcast)
+      assert_receive {:moq_announced, ^broadcast}, 10_000
+
+      :ok = Native.close_broadcast_producer(producer)
+      assert_receive {:moq_unannounced, ^broadcast}, 10_000
+
+      :ok = Native.close_announce_watcher(watcher)
+      close_pair(pub_session, sub_session)
+    end
+
+    test "first reports the broadcasts that are already announced", %{
+      broadcast: broadcast,
+      relay: relay
+    } do
+      {pub_session, sub_session} = connect_pair(relay)
+      {:ok, producer} = Native.create_broadcast_producer(pub_session, broadcast)
+      {:ok, consumer} = Native.create_broadcast_consumer(sub_session, broadcast, self())
+      assert_receive {:moq_broadcast_ready, ^broadcast}, 10_000
+
+      {:ok, watcher} = Native.watch_announces(sub_session, self())
+      assert_receive {:moq_announced, ^broadcast}, 10_000
+
+      :ok = Native.close_announce_watcher(watcher)
+      :ok = Native.close_broadcast_consumer(consumer)
+      :ok = Native.close_broadcast_producer(producer)
+      close_pair(pub_session, sub_session)
+    end
+
+    test "reports nothing after close_announce_watcher", %{broadcast: broadcast, relay: relay} do
+      {pub_session, sub_session} = connect_pair(relay)
+      {:ok, watcher} = Native.watch_announces(sub_session, self())
+      :ok = Native.close_announce_watcher(watcher)
+      assert :ok = Native.close_announce_watcher(watcher)
+
+      {:ok, producer} = Native.create_broadcast_producer(pub_session, broadcast)
+      {:ok, consumer} = Native.create_broadcast_consumer(sub_session, broadcast, self())
+      assert_receive {:moq_broadcast_ready, ^broadcast}, 10_000
+      refute_receive {:moq_announced, ^broadcast}, 500
+
+      :ok = Native.close_broadcast_consumer(consumer)
+      :ok = Native.close_broadcast_producer(producer)
+      close_pair(pub_session, sub_session)
+    end
+
+    test "reports :moq_announces_closed when the session closes", %{relay: relay} do
+      {:ok, session} = Native.create_session(relay.tcp, self(), false)
+      assert_receive :moq_connected, 10_000
+      {:ok, watcher} = Native.watch_announces(session, self())
+
+      :ok = Native.close_session(session)
+      assert_receive :moq_announces_closed, 10_000
+
+      :ok = Native.close_announce_watcher(watcher)
+    end
+  end
+
+  defp connect_pair(relay) do
+    {:ok, pub_session} = Native.create_session(relay.tcp, self(), false)
+    {:ok, sub_session} = Native.create_session(relay.tcp, self(), false)
+    assert_receive :moq_connected, 10_000
+    assert_receive :moq_connected, 10_000
+    {pub_session, sub_session}
+  end
+
+  defp close_pair(pub_session, sub_session) do
+    :ok = Native.close_session(sub_session)
+    :ok = Native.close_session(pub_session)
+  end
+
   # Receives :moq_catalog snapshots in arrival order until one satisfies
   # `matcher`, returning it. Intermediate snapshots are consumed on the way.
   defp await_renditions(broadcast, matcher) do

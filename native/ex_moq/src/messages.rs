@@ -32,6 +32,22 @@ pub(crate) fn send_disconnected(
     send(env, pid, (atoms::moq_disconnected(), reason))
 }
 
+pub(crate) fn send_announced(env: &mut OwnedEnv, pid: LocalPid, path: &str) -> Result<(), PidDead> {
+    send(env, pid, (atoms::moq_announced(), path))
+}
+
+pub(crate) fn send_unannounced(
+    env: &mut OwnedEnv,
+    pid: LocalPid,
+    path: &str,
+) -> Result<(), PidDead> {
+    send(env, pid, (atoms::moq_unannounced(), path))
+}
+
+pub(crate) fn send_announces_closed(env: &mut OwnedEnv, pid: LocalPid) -> Result<(), PidDead> {
+    send(env, pid, atoms::moq_announces_closed())
+}
+
 pub(crate) fn send_broadcast_ready(
     env: &mut OwnedEnv,
     pid: LocalPid,

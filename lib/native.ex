@@ -9,6 +9,7 @@ defmodule ExMoQ.Native do
   @type session :: reference()
   @type broadcast_producer :: reference()
   @type broadcast_consumer :: reference()
+  @type announce_watcher :: reference()
 
   @typedoc """
   Name of a track within a broadcast,
@@ -242,4 +243,40 @@ defmodule ExMoQ.Native do
   """
   @spec close_broadcast_consumer(broadcast_consumer()) :: :ok
   def close_broadcast_consumer(_broadcast_consumer), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Watches the broadcasts announced to the session.
+
+  Use it to discover broadcasts whose paths are not known in advance,
+  then consume each one with `create_broadcast_consumer/3`.
+  The relay forwards only the announces within the session's scope,
+  that is, under the path of the session URL that its token allows.
+  Paths are relative to that path.
+
+  The watcher first reports every broadcast that is already announced,
+  then each change. Sends to `pid`:
+    * `{:moq_announced, path :: String.t()}`
+        when a broadcast at `path` is announced
+    * `{:moq_unannounced, path :: String.t()}`
+        when the broadcast at `path` is no longer announced.
+        A publisher that ends its broadcast causes it, and so does a lost connection
+        of the session or of the publisher
+    * `:moq_announces_closed`
+        when the session's origin closes and no more announces can come
+
+  A route whose cost changes while it stays announced is not reported.
+  Multiple watchers may share one session.
+  """
+  @spec watch_announces(session(), pid()) :: {:ok, announce_watcher()}
+  def watch_announces(_session, _pid), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Stops an announce watcher. Idempotent.
+
+  The watcher stops asynchronously: a message that it was sending when this
+  function was called can still arrive. Ignore such late messages.
+  A watcher that is garbage-collected without an explicit close stops too.
+  """
+  @spec close_announce_watcher(announce_watcher()) :: :ok
+  def close_announce_watcher(_announce_watcher), do: :erlang.nif_error(:nif_not_loaded)
 end
