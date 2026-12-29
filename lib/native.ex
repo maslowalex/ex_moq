@@ -1,6 +1,16 @@
 defmodule ExMoQ.Native do
   @moduledoc """
   Elixir bindings to moq-net's native Rust API
+
+  A broadcast carries two kinds of tracks, which share one namespace for their names:
+
+    * media tracks, with encoded audio and video frames:
+      `add_track/6`, `update_track/3` and `send_frame/5`
+    * data tracks, with JSON documents or opaque binary values:
+      `add_data_track/4` and `send_data/4`
+
+  On the consumer side both kinds use `subscribe_track/4`.
+  The catalog reports them in separate messages, see `create_broadcast_consumer/3`.
   """
   use Rustler, otp_app: :ex_moq, crate: "ex_moq"
 
@@ -89,6 +99,88 @@ defmodule ExMoQ.Native do
   A rendition whose codec the bindings don't model is reported as `:unrecognized`.
   """
   @type renditions() :: %{track() => track_format() | :unrecognized}
+
+  @typedoc """
+  Why a subscriber must ignore an advertised data track.
+
+    * `{:mode, mode}`, `{:compression, name}` - a value that the bindings do not know
+    * `{:broadcast, path}` - the track is in another broadcast
+    * `{:invalid, message}` - the entry is malformed, or its content type and unknown fields
+      together have more than 4 KiB
+    * `{:section, section}` - the track is in a catalog section that the bindings do not read
+    * `{:stream_type, type}` - an MPEG-TS stream that is not KLV, by its PMT stream type
+    * `{:track, name}` - the entry refers to a track with a name other than its own
+    * `:name_conflict` - more than one entry uses the name
+
+  The texts come from the publisher and have at most 256 bytes.
+  """
+  @type unsupported_reason() ::
+          {:mode, String.t()}
+          | {:compression, String.t()}
+          | {:broadcast, String.t()}
+          | {:invalid, String.t()}
+          | {:section, String.t()}
+          | {:stream_type, byte()}
+          | {:track, String.t()}
+          | :name_conflict
+
+  @typedoc """
+  The data tracks that the broadcast currently advertises, keyed by track name.
+  Holds the first 64 by name.
+  """
+  @type data_tracks() :: %{
+          track() => ExMoQ.DataTrackFormat.t() | {:unsupported, unsupported_reason()}
+        }
+
+  @doc """
+  Adds a data track to the given broadcast and advertises it in the catalog.
+  Values are then sent with `send_data/4`. `remove_track/2` retires it.
+
+  `priority` is the same as in `add_track/6`. `nil` means 90, which sends data ahead of
+  audio and video.
+
+  `:invalid_extra` means that the `extra` field is not the text of a JSON object,
+  holds a field that `ExMoQ.DataTrackFormat` models, or is too large.
+  """
+  @spec add_data_track(broadcast_producer(), track(), ExMoQ.DataTrackFormat.t(), 0..255 | nil) ::
+          :ok
+          | {:error,
+             :track_already_exists
+             | :invalid_extra
+             | :producer_poisoned
+             | (reason :: String.t())}
+  def add_data_track(_broadcast_producer, _track, _format, _priority),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Sends one complete value to the data track named `track`.
+
+  `timestamp_ns` is on the same timeline as the timestamps of `send_frame/5`.
+  It travels with a resolution of one microsecond.
+
+  A refused value (`:invalid_json`, `:payload_too_large`, `:invalid_timestamp`, `:stream_full`)
+  leaves the track intact.
+  `:invalid_json` also covers what common readers refuse:
+  more than 127 nested levels, and numbers that a 64-bit float cannot hold.
+  `:payload_too_large` means more than 4 MiB.
+  `:invalid_timestamp` means that the timestamp is negative or is 2^62 or more.
+  `:stream_full` means that the log holds 8192 values or 32 MiB, the most that a MoQ group can.
+  To continue, remove the track and add one under a new name:
+  a relay goes on serving the finished log to subscribers of the old name.
+  """
+  @spec send_data(broadcast_producer(), track(), non_neg_integer(), binary()) ::
+          :ok
+          | {:error,
+             :unknown_track
+             | :kind_mismatch
+             | :invalid_json
+             | :payload_too_large
+             | :invalid_timestamp
+             | :stream_full
+             | :producer_poisoned
+             | (reason :: String.t())}
+  def send_data(_broadcast_producer, _track, _timestamp_ns, _payload),
+    do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
   Adds a track of any supported codec to the given broadcast.
@@ -180,6 +272,11 @@ defmodule ExMoQ.Native do
         a rendition replaced in place arrives as a changed entry
         under the same name, and the wire track of a live subscription keeps flowing.
         Unsubscribing on such a change is also the caller's call to make.
+    * `{:moq_data_catalog, path :: String.t(), data_tracks :: data_tracks()}`
+        with the advertised data tracks, each time that set changes,
+        just before the `:moq_catalog` message of the same update.
+        A broadcast that never has data tracks sends none.
+        A malformed data entry is reported as unsupported and does not affect the media.
   """
   @spec create_broadcast_consumer(session(), String.t(), pid()) :: {:ok, broadcast_consumer()}
   def create_broadcast_consumer(_session, _path, _pid),
@@ -196,13 +293,46 @@ defmodule ExMoQ.Native do
   Don't reuse tokens.
 
   Sends to the consumer's `pid`:
-    * `{:moq_frame, token(), binary(), timestamp_ns :: non_neg_integer(), keyframe? :: boolean()}`
-        for every received frame
+    * `{:moq_frame, token(), binary(), timestamp_ns :: non_neg_integer() | nil,
+      keyframe? :: boolean()}`
+        for every received frame.
+        A data track sends its decoded values this way, with `keyframe?` always `true`.
+        The timestamp is `nil` only for KLV whose MPEG-TS source has no PTS.
+        One KLV value holds all the KLV sets of one PES packet.
+        The rate of a data track has a limit, see "Rate limit" below.
+    * `{:moq_data_dropped, token(), reason :: String.t()}`
+        when values of a data track, or parts of a KLV value, cannot be read and are skipped.
+        Sent once for each run of bad values. The subscription stays live.
+        `reason` never contains the value.
     * `{:moq_track_finished, token()}`
         when the wire track finishes
     * `{:moq_track_error, token(), reason :: String.t()}`
         when the subscription fails on the native side
-        while the track may still be advertised in the catalog
+        while the track may still be advertised in the catalog.
+        A `:stream` data track fails when it continues in a second MoQ group
+        and, if it is compressed, on the first value that cannot be decompressed
+        or is larger than `max_payload`.
+
+  ## Rate limit
+
+  A few bytes on the wire can become a large value: a compressed value, or a small change of
+  a large JSON document. Thus each data subscription can deliver 4 MiB of decoded values at
+  once, and then 1 MiB in each second. Each value counts as its size plus 256 bytes.
+
+  Above this limit:
+
+    * On a `:snapshot` track, a newer value replaces the value that waits.
+      The newest value always arrives.
+    * On a `:stream` track, and on a KLV track, the values wait and no value is replaced.
+      KLV that waits longer than `latency_ns` can be skipped.
+
+  ## Order of KLV
+
+  A KLV set does not replace the set before it. Thus a `:binary` `:snapshot` track with the
+  content type `application/smpte336m` also delivers a value that the network delayed.
+  The newer values wait for it, but not longer than the `latency_ns` of the subscription.
+  A value that arrives even later is delivered out of order.
+  A subscription that starts in the middle of a KLV track waits one time for `latency_ns`.
   """
   @spec subscribe_track(broadcast_consumer(), track(), token(), ExMoQ.Subscription.t()) ::
           :ok | {:error, :consumer_closed}
