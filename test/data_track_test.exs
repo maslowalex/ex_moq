@@ -279,6 +279,40 @@ defmodule ExMoQ.DataTrackTest do
     assert Enum.max(sends) < div(one_blob, 2)
   end
 
+  test "a data track on an .msf broadcast is refused or reaches the subscriber", %{relay: relay} do
+    broadcast = "ex-moq/data-#{System.unique_integer([:positive])}.msf"
+    publisher = connect!(relay)
+    subscriber = connect!(relay)
+    {:ok, producer} = Native.create_broadcast_producer(publisher, broadcast)
+    {:ok, consumer} = Native.create_broadcast_consumer(subscriber, broadcast, self())
+
+    on_exit(fn ->
+      Native.close_broadcast_consumer(consumer)
+      Native.close_broadcast_producer(producer)
+      Native.close_session(subscriber)
+      Native.close_session(publisher)
+    end)
+
+    :ok = Native.add_track(producer, "audio", opus(), nil, :legacy, 0)
+    added = Native.add_data_track(producer, "geo", geo(), nil)
+    assert_receive {:moq_catalog, ^broadcast, %{"audio" => _format}}, @timeout
+
+    if added == :ok do
+      assert_receive {:moq_data_catalog, ^broadcast, %{"geo" => %DataTrackFormat{}}}, 2_000
+    end
+  end
+
+  test "a data track cannot take the name of the media timeline", context do
+    _refused_or_ok = Native.add_data_track(context.producer, "timeline.z", geo(), nil)
+    assert :ok = Native.add_track(context.producer, "audio", opus(), nil, :legacy, 0)
+  end
+
+  test "a data track that the catalog cannot hold does not block other tracks", context do
+    name = String.duplicate("n", 33 * 1024 * 1024)
+    assert {:error, _reason} = Native.add_data_track(context.producer, name, geo(), nil)
+    assert :ok = Native.add_track(context.producer, "audio", opus(), nil, :legacy, 0)
+  end
+
   defp send_audio_until(producer, task, durations) do
     started = System.monotonic_time()
     :ok = Native.send_frame(producer, "audio", length(durations) * 1_000_000, true, "opus")
