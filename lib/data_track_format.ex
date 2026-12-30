@@ -19,6 +19,20 @@ defmodule ExMoQ.DataTrackFormat do
       `bitrate`, `jitter` or `delay`.
 
   `content_type` and `extra` together can have at most 4 KiB.
+
+  ## The text of a JSON snapshot
+
+  On a `:json` `:snapshot` track the subscriber does not always get the exact text that was sent.
+  Other publishers can send a document as a full value and patches of it,
+  so the consumer parses each document and prints it again:
+
+    * White space, the order of the object members and the form of a number or string can change.
+    * If an object has members with the same name, only the last one stays.
+    * An integer that does not fit in 64 bits becomes a float, and a float keeps
+      only the digits that 64 bits can hold. Send such a number as a string.
+
+  If the exact bytes are important, for example for a signature, use a `:binary` track
+  with the content type `application/json`. A `:json` `:stream` track also keeps the bytes.
   """
 
   @type t :: %__MODULE__{

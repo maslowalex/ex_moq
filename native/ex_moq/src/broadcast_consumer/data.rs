@@ -979,4 +979,142 @@ mod tests {
         let pause = PATIENCE * 2 / 3;
         assert_eq!(read_overtaken(klv(false), &[0, 2, 3, 1], pause), sets);
     }
+
+    const PAUSE: Duration = Duration::from_millis(20);
+
+    /// Opens a group that holds one frame. The time of the frame is `sequence`, in microseconds.
+    fn open_group(
+        track: &Producer,
+        sequence: u64,
+        value: &'static str,
+    ) -> moq_net::group::Producer {
+        let info = moq_net::group::Info { sequence };
+        let mut group = track.create_group(info).unwrap();
+        let at = moq_net::Timestamp::from_micros(sequence).unwrap();
+        group.write_frame(at, Bytes::from(value)).unwrap();
+        group
+    }
+
+    /// Reads a track while `write` fills it.
+    fn read_live(layout: Layout, write: impl AsyncFnOnce(Producer)) -> Vec<Event> {
+        let (track, subscriber) = track();
+        let mut events = Vec::new();
+        let sink = Sink::new(&mut events);
+
+        runtime().block_on(async {
+            let read = super::read(subscriber, layout, sink, PATIENCE);
+            let (result, ()) = tokio::join!(read, write(track));
+            assert!(result.is_ok());
+        });
+        events
+    }
+
+    #[test]
+    fn a_newer_snapshot_does_not_wait_for_an_open_group() {
+        let snapshots = layout(DataKind::Json, DataMode::Snapshot, None);
+        let events = read_live(snapshots, async |track| {
+            let mut stalled = open_group(&track, 0, "0");
+            sleep(PAUSE).await;
+            open_group(&track, 1, "1").finish().unwrap();
+            sleep(PAUSE).await;
+
+            let late = moq_net::Timestamp::from_micros(2).unwrap();
+            stalled.write_frame(late, Bytes::from("2")).unwrap();
+            stalled.finish().unwrap();
+            track.finish().unwrap();
+        });
+        assert_eq!(events, [sent("0", 0), sent("1", 1)]);
+    }
+
+    #[test]
+    fn a_failed_patch_does_not_lose_the_document_before_it() {
+        let filler = format!(r#""{}""#, "x".repeat(LARGE - 100));
+        let good = r#"{"good":true}"#;
+        let mut groups = vec![vec![filler.as_str()]; BURST / LARGE + 2];
+        groups.push(vec![good, "{nope"]);
+
+        let large = Layout {
+            max_payload: LARGE,
+            ..layout(DataKind::Json, DataMode::Snapshot, None)
+        };
+        let (events, result) = read(large, &groups);
+        assert!(result.is_ok());
+        assert!(events.contains(&sent(good, 0)));
+    }
+
+    #[test]
+    fn rejected_values_are_not_free() {
+        let unterminated = format!("\"{}", "x".repeat(LARGE - 1));
+        let log = deflated(&vec![unterminated.as_str(); BURST / LARGE + 3]);
+        let large = Layout {
+            max_payload: LARGE,
+            ..layout(
+                DataKind::Json,
+                DataMode::Stream,
+                Some(DataCompression::Deflate),
+            )
+        };
+
+        let started = Instant::now();
+        let (events, result) = read(large, &[log]);
+
+        assert!(result.is_ok());
+        assert_eq!(events, [Dropped]);
+        assert!(started.elapsed() >= Budget::refill_time(2 * LARGE));
+    }
+
+    #[test]
+    #[ignore = "prints a measurement, run it with --release"]
+    fn the_cost_of_superseded_documents() {
+        const COUNT: u32 = 30;
+        const MAX_DOCUMENT: usize = 4 * 1024 * 1024;
+
+        let document = format!("[{}0]", "0,".repeat(MAX_DOCUMENT / 2 - 8));
+        let group = deflated(&[&document]);
+        let wire = group[0].len();
+        let snapshots = Layout {
+            max_payload: MAX_DOCUMENT,
+            ..layout(
+                DataKind::Json,
+                DataMode::Snapshot,
+                Some(DataCompression::Deflate),
+            )
+        };
+
+        let started = Instant::now();
+        let (events, _) = read(snapshots, &vec![group; COUNT as usize]);
+        let each = started.elapsed() / COUNT;
+        println!(
+            "{wire} bytes on the wire cost {each:?}, {} of {COUNT} documents delivered",
+            events.len()
+        );
+    }
+
+    #[test]
+    fn a_lost_klv_group_is_reported() {
+        let events = read_live(klv(false), async |track| {
+            open_group(&track, 0, "\0a").finish().unwrap();
+            let info = moq_net::group::Info { sequence: 1 };
+            let lost = track.create_group(info).unwrap();
+            sleep(PAUSE).await;
+            lost.abort(moq_net::Error::Cancel).unwrap();
+            open_group(&track, 2, "\0c").finish().unwrap();
+            track.finish().unwrap();
+        });
+        let set = |value: &str| Sent(value.to_owned(), None);
+        assert_eq!(events, [set("a"), Dropped, set("c")]);
+    }
+
+    #[test]
+    fn a_klv_group_that_is_created_again_is_delivered_once() {
+        let events = read_live(klv(false), async |track| {
+            let first = open_group(&track, 0, "\0a");
+            sleep(PAUSE).await;
+            first.abort(moq_net::Error::Cancel).unwrap();
+            open_group(&track, 0, "\0a").finish().unwrap();
+            open_group(&track, 1, "\0b").finish().unwrap();
+            track.finish().unwrap();
+        });
+        assert_eq!(events, ["a", "b"].map(|set| Sent(set.to_owned(), None)));
+    }
 }

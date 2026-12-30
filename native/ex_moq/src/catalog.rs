@@ -465,4 +465,20 @@ mod tests {
             supported(DataKind::Json, None, "{}")
         );
     }
+
+    #[test]
+    fn an_empty_reference_names_the_same_broadcast() {
+        assert_eq!(
+            entry("json", json!({"mode": "snapshot", "broadcast": ""})),
+            supported(DataKind::Json, None, "{}")
+        );
+    }
+
+    #[test]
+    fn a_reference_to_the_parent_is_another_broadcast() {
+        assert_eq!(
+            entry("json", json!({"mode": "snapshot", "broadcast": "."})),
+            unsupported(Unsupported::Broadcast(".".to_owned()))
+        );
+    }
 }

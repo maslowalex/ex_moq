@@ -417,7 +417,7 @@ fn deflate_bound(payload: usize) -> u64 {
 /// A live data track. JSON and binary tracks share one wire format: the payload is the frame.
 ///
 /// A JSON snapshot is written as one full document per group and never as merge-patch deltas,
-/// so a subscriber can start at any group and the document keeps its bytes.
+/// so a subscriber can start at any group. The consumer prints the document again.
 ///
 /// The writer has its own lock, so that compressing a value never holds up the media,
 /// which shares the lock of the whole producer.
