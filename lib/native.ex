@@ -318,6 +318,8 @@ defmodule ExMoQ.Native do
   A few bytes on the wire can become a large value: a compressed value, or a small change of
   a large JSON document. Thus each data subscription can deliver 4 MiB of decoded values at
   once, and then 1 MiB in each second. Each value counts as its size plus 256 bytes.
+  A second limit of the same size is for the work to decode. It also counts values that never
+  arrive, because they cannot be read or because a newer value replaced them.
 
   Above this limit:
 

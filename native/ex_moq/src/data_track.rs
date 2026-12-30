@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -5,6 +6,7 @@ use hang::catalog::{BinaryConfig, Compression, JsonConfig, Mode};
 use hang::moq_net;
 use moq_mux::container::ts;
 use rustler::{Encoder, Env, NifStruct, NifTaggedEnum, NifUnitEnum, Term};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use crate::klv;
@@ -497,11 +499,67 @@ impl DataTrack {
 
 /// Refuses what a stock reader refuses, so that no hop republishes a document the next one drops.
 ///
-/// Only a parse to `Value` finds nesting over 128 levels and numbers that no `f64` can hold.
+/// It refuses exactly what a parse to `Value` refuses, also nesting over 128 levels and numbers
+/// that no `f64` can hold. But it builds no tree, which can take 25 times the size of the text.
 pub(crate) fn check_json(payload: &[u8]) -> Result<(), String> {
-    serde_json::from_slice::<Value>(payload)
+    serde_json::from_slice::<Checked>(payload)
         .map(drop)
         .map_err(|e| e.to_string())
+}
+
+/// A JSON value that was read completely and not kept.
+///
+/// `serde::de::IgnoredAny` is not enough: `serde_json` skips the content without these checks.
+struct Checked;
+
+impl<'de> Deserialize<'de> for Checked {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(CheckedVisitor)
+    }
+}
+
+struct CheckedVisitor;
+
+impl<'de> Visitor<'de> for CheckedVisitor {
+    type Value = Checked;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Checked, A::Error> {
+        while items.next_element::<Checked>()?.is_some() {}
+        Ok(Checked)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Checked, A::Error> {
+        while members.next_entry::<Checked, Checked>()?.is_some() {}
+        Ok(Checked)
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +594,37 @@ mod tests {
         }
         for document in [&b"1e300"[..], b"null", b" {\"a\": [1.50]} "] {
             assert!(check_json(document).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_json_check_agrees_with_a_parse() {
+        let nested = [127, 128, 129].map(nested);
+        let documents = [
+            &b"-0"[..],
+            b"01",
+            b"1.",
+            b"18446744073709551616",
+            b"-1e999",
+            b"1e-999",
+            b"[1,]",
+            b"{1:2}",
+            br#"{"a":1,"a":2}"#,
+            br#"{"a":1e999}"#,
+            br#"{"a" 1}"#,
+            br#""\ud800""#,
+            br#""\ud83d\ude00""#,
+            b"\"\x01\"",
+            b"\xef\xbb\xbf1",
+            b"nul",
+        ];
+        for document in documents
+            .into_iter()
+            .chain(nested.iter().map(Vec::as_slice))
+        {
+            let parsed = serde_json::from_slice::<Value>(document);
+            let expected = parsed.map(drop).map_err(|e| e.to_string());
+            assert_eq!(check_json(document), expected);
         }
     }
 

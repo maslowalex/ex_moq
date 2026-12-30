@@ -2,12 +2,12 @@
 
 - **Reviewed:** `master...data-tracks` at commit `553bd20` (2 commits, 21 files, about 3,300 added lines).
 - **Date:** 2026-12-30.
-- **Result:** 10 findings, all reproduced. Fix findings 1, 2, 4 and 5 before the merge.
-  Finding 3 is closed: the behaviour is now documented.
+- **Result:** 10 findings, all reproduced. Findings 2, 4 and 7 are fixed, and finding 3 is documented.
+  Fix findings 1 and 5 before the merge.
 - **Tests:** one for each open finding, on the branch `data-tracks-review`. They assert the correct behaviour,
   so **they fail until the finding is fixed**.
 
-The source line numbers are the same on both branches, because the new tests are at the end of the files.
+The source line numbers are those of the branch `data-tracks-review`.
 Paths that start with a crate name, such as `moq-mux-0.10.25/src/...`, are in the cargo registry at the
 version that `Cargo.lock` holds.
 
@@ -29,15 +29,15 @@ describe this implementation and are not an agreed standard. All of them are wor
 | # | Finding | Spec | Where | Reproduced with | Test |
 |---|---|---|---|---|---|
 | 1 | Data tracks do not work on `.msf` broadcasts | not covered by msf-01 | [catalog.rs:110](../native/ex_moq/src/catalog.rs#L110) | real relay | [data_track_test.exs:282](../test/data_track_test.exs#L282) |
-| 2 | A snapshot subscriber gets stuck on an old value | **breaks** hang-03 §4.6.3 | [data.rs:116](../native/ex_moq/src/broadcast_consumer/data.rs#L116) | track reader | [data.rs:1013](../native/ex_moq/src/broadcast_consumer/data.rs#L1013) |
-| 3 | JSON snapshots are changed on delivery | allowed | [data.rs:407](../native/ex_moq/src/broadcast_consumer/data.rs#L407) | real relay | none, documented |
-| 4 | The rate limit does not cover the decoding work | no rule | [data.rs:284](../native/ex_moq/src/broadcast_consumer/data.rs#L284) | track reader | [data.rs:1046](../native/ex_moq/src/broadcast_consumer/data.rs#L1046) |
-| 5 | Lost KLV groups are not reported | no rule | [data.rs:164](../native/ex_moq/src/broadcast_consumer/data.rs#L164) | track reader | [data.rs:1094](../native/ex_moq/src/broadcast_consumer/data.rs#L1094) |
+| 2 | A snapshot subscriber gets stuck on an old value | **breaks** hang-03 §4.6.3 | fixed | track reader | [data.rs:1339](../native/ex_moq/src/broadcast_consumer/data.rs#L1339) |
+| 3 | JSON snapshots are changed on delivery | allowed | [data.rs:760](../native/ex_moq/src/broadcast_consumer/data.rs#L760) | real relay | none, documented |
+| 4 | The rate limit does not cover the decoding work | no rule | fixed | track reader | [data.rs:1473](../native/ex_moq/src/broadcast_consumer/data.rs#L1473) |
+| 5 | Lost KLV groups are not reported | no rule | [data.rs:324](../native/ex_moq/src/broadcast_consumer/data.rs#L324) | track reader | [data.rs:1494](../native/ex_moq/src/broadcast_consumer/data.rs#L1494) |
 | 6 | A data track named `timeline.z` blocks all media tracks | follows from hang-03 §7.1 | [broadcast_producer.rs:168](../native/ex_moq/src/broadcast_producer.rs#L168) | real relay | [data_track_test.exs:305](../test/data_track_test.exs#L305) |
-| 7 | A failed patch loses the good document before it | no rule | [data.rs:140](../native/ex_moq/src/broadcast_consumer/data.rs#L140) | track reader | [data.rs:1030](../native/ex_moq/src/broadcast_consumer/data.rs#L1030) |
-| 8 | An empty `broadcast` reference is refused | **breaks** hang-03 §4.8.1 | [data_track.rs:156](../native/ex_moq/src/data_track.rs#L156) | catalog parser | [catalog.rs:470](../native/ex_moq/src/catalog.rs#L470) |
+| 7 | A failed patch loses the good document before it | no rule | fixed | track reader | [data.rs:1356](../native/ex_moq/src/broadcast_consumer/data.rs#L1356) |
+| 8 | An empty `broadcast` reference is refused | **breaks** hang-03 §4.8.1 | [data_track.rs:158](../native/ex_moq/src/data_track.rs#L158) | catalog parser | [catalog.rs:470](../native/ex_moq/src/catalog.rs#L470) |
 | 9 | A failed `add_data_track` leaves its catalog entry behind | no rule | [broadcast_producer.rs:176](../native/ex_moq/src/broadcast_producer.rs#L176) | real relay | [data_track_test.exs:310](../test/data_track_test.exs#L310) |
-| 10 | A re-created KLV group is delivered twice | lite-06 §6.3.2 | [data.rs:219](../native/ex_moq/src/broadcast_consumer/data.rs#L219) | track reader | [data.rs:1109](../native/ex_moq/src/broadcast_consumer/data.rs#L1109) |
+| 10 | A re-created KLV group is delivered twice | lite-06 §6.3.2 | [data.rs:381](../native/ex_moq/src/broadcast_consumer/data.rs#L381) | track reader | [data.rs:1509](../native/ex_moq/src/broadcast_consumer/data.rs#L1509) |
 
 "Track reader" and "catalog parser" mean that the test calls the Rust code directly with a track or
 catalog made for the case. For findings 2, 5 and 10 it is not known how often a real network
@@ -74,14 +74,13 @@ Custom root fields are permitted, but other parsers ignore them ([msf-01 §5](ht
 
 ### 2. A snapshot subscriber gets stuck on an old value
 
-The inner loop of `read_snapshots`
-([data.rs:106-138](../native/ex_moq/src/broadcast_consumer/data.rs#L106-L138)) waits only for the next
-frame of the current group. If that group stays open, the reader does not see that newer groups arrived.
+The inner loop of `read_snapshots` waited only for the next frame of the current group. If that group stayed
+open, the reader did not see that newer groups arrived.
 
 Values received in 1 second, when group 0 stays open and groups 1 to 3 arrive complete (a one-time comparison,
 the stock consumer is not part of the test):
 
-| Case | ExMoQ | Stock `moq_json` consumer |
+| Case | ExMoQ before the fix | Stock `moq_json` consumer |
 |---|---|---|
 | Group 0 finished (control) | 0, 1, 2, 3 | 0, 1, 2, 3 |
 | Group 0 open, `max_age` 5 s | 0 | 0, 1, 2, 3 |
@@ -91,7 +90,8 @@ the stock consumer is not part of the test):
 The wait ends when the newer timestamps are `latency_ns` ahead. If the timestamps do not advance, this
 limit is never reached.
 
-**Suggested fix:** also select on `track.next_group()` in the inner loop, and change to the newer group.
+**Fixed:** `read_snapshots` also selects on `track.next_group()`, and changes to the newer group when the current
+one has no more frames ready.
 
 **References:** `moq-json-0.5.22/src/snapshot/consumer.rs:73` (`poll_next` goes to the newest group first),
 `moq-net-0.3.24/src/model/track.rs:631` (`is_stale`).
@@ -100,17 +100,14 @@ limit is never reached.
 group". The wait can be endless because [lite-06 §6.2](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-lite-06#section-6.2) expires a group by timestamps only: "Timestamps are the
 only measure".
 
-**Test:** [`a_newer_snapshot_does_not_wait_for_an_open_group`](../native/ex_moq/src/broadcast_consumer/data.rs#L1013)
+**Test:** [`a_newer_snapshot_does_not_wait_for_an_open_group`](../native/ex_moq/src/broadcast_consumer/data.rs#L1339)
 
 ### 4. The rate limit does not cover the decoding work
 
-Only values that go out are charged to `Budget`
-([data.rs:563](../native/ex_moq/src/broadcast_consumer/data.rs#L563) and
-[data.rs:583](../native/ex_moq/src/broadcast_consumer/data.rs#L583)). A value that is decoded and then
-rejected, or replaced by a newer one, costs nothing.
+Only values that went out were charged to `Budget`. A value that was decoded and then rejected, or replaced by a
+newer one, cost nothing.
 
-Measured on a development Mac with a release build. The first row comes from the ignored test
-[`the_cost_of_superseded_documents`](../native/ex_moq/src/broadcast_consumer/data.rs#L1068), the second one from a one-time run:
+Measured before the fix, on a development Mac with a release build:
 
 | Input | On the wire | Decoded | Time |
 |---|---|---|---|
@@ -120,13 +117,30 @@ Measured on a development Mac with a release build. The first row comes from the
 At 46 ms for each 18 KB frame, about 3 Mbit/s from one publisher keeps one thread of the shared tokio
 runtime busy. All sessions share that runtime. This matters if publishers are not trusted.
 
-**Suggested fix:** charge the decoded size plus `MESSAGE_COST` for each decoded frame, including rejected
-values and applied patches.
+**Fixed:** in three parts.
+
+- Each subscription has a second budget for the bytes that it decodes, also if the value is rejected. While it is used
+  up, a snapshot track skips to the newest group without decoding the groups in between.
+- Work on more than 16 KiB runs in `spawn_blocking`: decompress, parse, print, and free a document.
+- The JSON check builds no tree. It is 1.6 to 3 times faster, and needs no memory instead of up to 100 MB.
+
+The longest time that another task had to wait for a thread, with 6 documents of 4 MiB in each session and
+2 runtime threads (median of 5 runs):
+
+| Sessions | Before | After |
+|---|---|---|
+| 1 | 2.0 ms | 3.0 ms |
+| 4 | 49.5 ms | 5.7 ms |
+
+With one session the other thread was free, so there was nothing to gain.
 
 **Spec:** no rule covers the total decoding work. [flate-00 §6](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-flate-00#section-6) requires a limit on the decompressed size of each
 object, and `max_payload` does that. The limit that this finding is about is the one that ExMoQ documents itself.
 
-**Test:** [`rejected_values_are_not_free`](../native/ex_moq/src/broadcast_consumer/data.rs#L1046)
+**Tests:** [`rejected_values_are_not_free`](../native/ex_moq/src/broadcast_consumer/data.rs#L1473),
+[`rejected_snapshots_are_not_free_and_do_not_hold_the_newest_one`](../native/ex_moq/src/broadcast_consumer/data.rs#L1394),
+[`a_large_document_does_not_hold_the_thread`](../native/ex_moq/src/broadcast_consumer/data.rs#L1441),
+[`a_used_up_budget_does_not_delay_the_end_of_a_track`](../native/ex_moq/src/broadcast_consumer/data.rs#L1421)
 
 ### 5. Lost KLV groups are not reported
 
@@ -143,13 +157,13 @@ A KLV set does not replace the one before it, and
 is in its own group ([mpegts-00 §5](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-mpegts-00#section-5)), so one reset loses one complete KLV value. No spec requires a consumer to
 report that. The promise comes from the ExMoQ documentation.
 
-**Test:** [`a_lost_klv_group_is_reported`](../native/ex_moq/src/broadcast_consumer/data.rs#L1094)
+**Test:** [`a_lost_klv_group_is_reported`](../native/ex_moq/src/broadcast_consumer/data.rs#L1494)
 
 ## Smaller problems
 
 ### 3. JSON snapshots are changed on delivery (documented)
 
-`document()` prints a `serde_json::Value` again instead of delivering the bytes that arrived.
+`DocumentDecoder::take_value` prints a `serde_json::Value` again instead of delivering the bytes that arrived.
 
 ```text
 sent      {"id":123456789012345678901234,"b": 1,"a":18446744073709551615,"b":2}
@@ -186,20 +200,21 @@ of the timeline ([hang-03 §7.1](https://datatracker.ietf.org/doc/html/draft-lcu
 
 ### 7. A failed patch loses the good document before it
 
-A failed `delta` clears the document in the decoder. If the subscription is over its rate limit, the good
-document was not printed yet, so `document()` returns nothing and an older value goes out instead.
-[native.ex:325](../lib/native.ex#L325) says that the newest value always arrives.
-Below the rate limit the document is delivered correctly.
+A failed `delta` clears the document in the decoder. If the subscription was over its rate limit, the good
+document was not printed yet, so an older value went out instead.
+[native.ex:327](../lib/native.ex#L327) says that the newest value always arrives.
+Below the rate limit the document was delivered correctly.
 
-**Suggested fix:** print the waiting document before a patch is applied that can fail, or keep the last good
-value in `newest` on `DecodeError::Group`.
+**Fixed:** while a document waits, `DocumentDecoder` tries a patch on an empty document first. JSON documents and
+plain values now have separate decoder types, so the `unreachable!` is gone too.
 
 **Reference:** `moq-json-0.5.22/src/snapshot/decoder.rs:99-127` (`delta`).
 
 **Spec:** [hang-03 §4.6.3](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-hang-03#section-4.6.3) calls a snapshot track lossy, so the loss of one value is not a violation. The promise
 that the newest value arrives comes from the ExMoQ documentation.
 
-**Test:** [`a_failed_patch_does_not_lose_the_document_before_it`](../native/ex_moq/src/broadcast_consumer/data.rs#L1030)
+**Tests:** [`a_failed_patch_does_not_lose_the_document_before_it`](../native/ex_moq/src/broadcast_consumer/data.rs#L1356),
+[`a_document_waits_unchanged_while_bad_patches_arrive`](../native/ex_moq/src/broadcast_consumer/data.rs#L1372)
 
 ### 8. An empty `broadcast` reference is refused
 
@@ -237,7 +252,7 @@ The test needs a track name of 33 MB to cause this.
 
 If a group is aborted after its value was read, and is then created again with the same sequence, `InSequence`
 returns it a second time. `read_log` handles this case with `resume`
-([data.rs:294](../native/ex_moq/src/broadcast_consumer/data.rs#L294)), but `read_sets` does not.
+([data.rs:463](../native/ex_moq/src/broadcast_consumer/data.rs#L463)), but `read_sets` does not.
 
 **Suggested fix:** remember the sequences that were delivered recently, and skip repeats.
 
@@ -245,7 +260,7 @@ returns it a second time. `read_log` handles this case with `resume`
 one publisher "is responsible for [...] ignoring any frame it has already received" ([lite-06 §6.3.2](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-lite-06#section-6.3.2)). A group
 that arrives as a stream and as a datagram MUST be deduplicated by its sequence ([lite-06 §6.4](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-lite-06#section-6.4)).
 
-**Test:** [`a_klv_group_that_is_created_again_is_delivered_once`](../native/ex_moq/src/broadcast_consumer/data.rs#L1109)
+**Test:** [`a_klv_group_that_is_created_again_is_delivered_once`](../native/ex_moq/src/broadcast_consumer/data.rs#L1509)
 
 ## Other differences from the spec
 
@@ -257,7 +272,7 @@ These are not in the count above, and they have no tests. The first two look lik
   ([catalog.rs:28](../native/ex_moq/src/catalog.rs#L28) explains why). [hang-04 §2.5](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-hang-04#section-2.5) makes the rule stricter, for
   each malformed entry.
 - **KLV in the `binary` section is not read as a snapshot.** If the `mime` is `application/smpte336m`, ExMoQ delivers
-  every group ([data_track.rs:71](../native/ex_moq/src/data_track.rs#L71)). By [hang-03 §4.6.3](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-hang-03#section-4.6.3) other consumers read
+  every group ([data_track.rs:73](../native/ex_moq/src/data_track.rs#L73)). By [hang-03 §4.6.3](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-hang-03#section-4.6.3) other consumers read
   only the newest group, and by [hang-03 §4.6.2](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-hang-03#section-4.6.2) `mime` is only descriptive. So KLV that ExMoQ publishes this way
   can lose values in other players.
 - **KLV on an `.msf` broadcast is not read.** [mpegts-00 §6.2](https://datatracker.ietf.org/doc/html/draft-lcurley-moq-mpegts-00#section-6.2) puts the same `mpegts` section in an MSF catalog, but
@@ -277,10 +292,9 @@ The Elixir tests need `moq-relay`, like the other integration tests.
 ```sh
 cargo test --workspace
 mix test
-cargo test --release -p ex_moq the_cost_of_superseded_documents -- --ignored --nocapture
 ```
 
-Expected result while no open finding is fixed: 6 Rust tests and 3 Elixir tests fail. All tests that were on
+Expected result while no open finding is fixed: 3 Rust tests and 3 Elixir tests fail. All tests that were on
 `data-tracks` before pass (46 Rust, 32 Elixir), and so does the new test for the reference `"."`.
 
 ## Other checks
