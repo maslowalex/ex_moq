@@ -68,6 +68,9 @@ Use the `:snapshot` mode for a value that repeats, such as a position.
 A `:stream` track is a log that holds at most 8192 values or 32 MiB.
 See `ExMoQ.DataTrackFormat` and `ExMoQ.Native` for the details.
 
+A broadcast whose name ends in `.msf` cannot have data tracks, because the MSF catalog lists only
+audio and video. `add_data_track/4` returns `{:error, :data_tracks_unsupported}` for it.
+
 ## Copyright and License
 
 Copyright 2026, [Software Mansion](https://swmansion.com/?utm_source=git&utm_medium=readme&utm_campaign=ex_moq)

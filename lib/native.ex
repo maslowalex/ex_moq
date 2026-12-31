@@ -141,12 +141,20 @@ defmodule ExMoQ.Native do
 
   `:invalid_extra` means that the `extra` field is not the text of a JSON object,
   holds a field that `ExMoQ.DataTrackFormat` models, or is too large.
+
+  `:data_tracks_unsupported` means that the broadcast name ends in `.msf`.
+  Subscribers of such a broadcast read the MSF catalog, which lists only audio and video,
+  so they would never see the track. Use a name with the suffix `.hang` or without a suffix.
+
+  The name of a data track can have at most 4096 bytes. The name `timeline.z` is reserved for
+  the timeline of the media tracks, and gives `:track_already_exists`.
   """
   @spec add_data_track(broadcast_producer(), track(), ExMoQ.DataTrackFormat.t(), 0..255 | nil) ::
           :ok
           | {:error,
              :track_already_exists
              | :invalid_extra
+             | :data_tracks_unsupported
              | :producer_poisoned
              | (reason :: String.t())}
   def add_data_track(_broadcast_producer, _track, _format, _priority),
@@ -189,7 +197,7 @@ defmodule ExMoQ.Native do
   Arguments:
     * `broadcast_producer` - the target broadcast's resource,
       the result of calling `create_broadcast_producer/2`.
-    * `track` - name of the track.
+    * `track` - name of the track. `timeline.z` is reserved, and gives `:track_already_exists`.
     * `format` - codec format, see `t:track_format/0`.
     * `priority` - the track's delivery priority:
       under congestion, tracks with a higher value are sent first.
@@ -256,7 +264,7 @@ defmodule ExMoQ.Native do
   Subscribe to individual tracks with `subscribe_track/4`.
 
   The catalog format is detected from the broadcast name's filename-style suffix:
-    * `.msf`  -> MSF
+    * `.msf`  -> MSF, which has no data tracks
     * `.hang` -> hang
     * default -> hang
 
@@ -302,6 +310,9 @@ defmodule ExMoQ.Native do
         The rate of a data track has a limit, see "Rate limit" below.
     * `{:moq_data_dropped, token(), reason :: String.t()}`
         when values of a data track, or parts of a KLV value, cannot be read and are skipped.
+        This includes a KLV value that is cut off in transit, or that does not arrive within
+        `latency_ns` after its MoQ group started to arrive and newer values came.
+        A KLV value of which nothing arrives is not reported.
         Sent once for each run of bad values. The subscription stays live.
         `reason` never contains the value.
     * `{:moq_track_finished, token()}`
@@ -327,6 +338,12 @@ defmodule ExMoQ.Native do
       The newest value always arrives.
     * On a `:stream` track, and on a KLV track, the values wait and no value is replaced.
       KLV that waits longer than `latency_ns` can be skipped.
+
+  ## Order of snapshots
+
+  Each group of a `:snapshot` track replaces the group before it. When a newer group arrives,
+  the subscription does not wait for the rest of an older one, whatever `latency_ns` is.
+  Values that already arrived are still delivered. KLV is different, see below.
 
   ## Order of KLV
 

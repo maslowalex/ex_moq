@@ -70,6 +70,7 @@ pub(crate) mod atoms {
         stream_full,
         invalid_extra,
         invalid_timestamp,
+        data_tracks_unsupported,
     }
 }
 
@@ -237,6 +238,7 @@ fn add_data_track(
         .add_data_track(track, &format, advert, priority)
         .map_err(|e| match e {
             AddTrackError::AlreadyExists => nif_error!(atoms::track_already_exists()),
+            AddTrackError::DataUnsupported => nif_error!(atoms::data_tracks_unsupported()),
             other => nif_error!("{other}"),
         })?;
 

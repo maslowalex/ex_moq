@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
 use std::time::Duration;
 
@@ -30,6 +30,9 @@ const INLINE: usize = 16 * 1024;
 
 /// The most bytes that DEFLATE can make of one byte.
 const DEFLATE_RATIO: usize = 1032;
+
+/// The number of KLV groups to remember, so that a repeated one is not delivered again.
+const REMEMBERED_GROUPS: usize = 1024;
 
 /// How to turn the frames of a data track into values.
 pub(super) struct Layout {
@@ -88,6 +91,9 @@ async fn read(
 ///
 /// While the delivery budget is used up, a newer value replaces the one that waits.
 /// While the work budget is used up, a newer group replaces the current one before it is decoded.
+///
+/// The frames that already arrived are read first, as far as the budgets allow. But a group that
+/// has none and is still open gives way to a newer group, because its end can be late or never come.
 async fn read_snapshots<D: SnapshotDecoder>(
     subscriber: moq_net::track::Subscriber,
     layout: Layout,
@@ -301,6 +307,9 @@ fn discard(decoder: impl SnapshotDecoder) {
 }
 
 /// Reads KLV. A set does not replace the one before it, so no group is skipped for being late.
+///
+/// Each group holds one value, so a group that ends without any is a lost value. An error after
+/// the value loses nothing.
 async fn read_sets(
     subscriber: moq_net::track::Subscriber,
     layout: Layout,
@@ -312,18 +321,31 @@ async fn read_sets(
         next: 0,
         early: BTreeMap::new(),
         patience,
+        delivered: VecDeque::new(),
     };
     let mut work = Budget::new();
 
     while let Some(mut group) = groups.next_group().await? {
         let mut decoder = ValueDecoder::new(&layout);
+        let mut empty = true;
 
         loop {
             yield_now().await;
             sink.budget.ready().await;
-            let Ok(Some(frame)) = group.read_frame().await else {
-                break;
+            let frame = match group.read_frame().await {
+                Ok(Some(frame)) => frame,
+                end if empty => {
+                    if sink.drop_value(lost_group(end.err())).is_break() {
+                        return Ok(());
+                    }
+                    break;
+                }
+                _ => break,
             };
+            if empty {
+                groups.remember(group.sequence);
+                empty = false;
+            }
 
             let decoded;
             (decoder, decoded) = decoder.offload(frame, &mut work).await?;
@@ -344,6 +366,14 @@ async fn read_sets(
     Ok(())
 }
 
+/// `moq_net` gives no error for an open group that is older than `max_age`. It ends the group.
+fn lost_group(error: Option<moq_net::Error>) -> String {
+    match error {
+        Some(error) => format!("group lost: {error}"),
+        None => "group ended without a value".to_owned(),
+    }
+}
+
 /// The groups of a track in the order of their sequence.
 ///
 /// Each group has its own stream, and streams can overtake each other. The groups behind a gap
@@ -356,6 +386,8 @@ struct InSequence {
     /// It is `None` when `patience` is longer than the clock can count.
     early: BTreeMap<u64, (Option<Instant>, moq_net::group::Consumer)>,
     patience: Duration,
+    /// The last groups that gave a frame. A group that was lost before that can still come again.
+    delivered: VecDeque<u64>,
 }
 
 impl InSequence {
@@ -376,6 +408,8 @@ impl InSequence {
                 }
             };
             match received {
+                // A publisher or a relay can create an aborted group again.
+                Ok(Some(group)) if self.delivered.contains(&group.sequence) => {}
                 Ok(Some(group)) => {
                     let deadline = Instant::now().checked_add(self.patience);
                     self.early.insert(group.sequence, (deadline, group));
@@ -388,6 +422,13 @@ impl InSequence {
                 }
             }
         }
+    }
+
+    fn remember(&mut self, sequence: u64) {
+        if self.delivered.len() == REMEMBERED_GROUPS {
+            self.delivered.pop_front();
+        }
+        self.delivered.push_back(sequence);
     }
 
     fn take_first(&mut self) -> Option<moq_net::group::Consumer> {
@@ -1353,6 +1394,37 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_snapshot_replaces_a_group_without_any_frame() {
+        for kind in [DataKind::Json, DataKind::Binary] {
+            let snapshots = layout(kind, DataMode::Snapshot, None);
+            let events = read_live(snapshots, async |track| {
+                let info = moq_net::group::Info { sequence: 0 };
+                let _stalled = track.create_group(info).unwrap();
+                sleep(PAUSE).await;
+                open_group(&track, 1, "1").finish().unwrap();
+                sleep(PAUSE).await;
+                open_group(&track, 2, "2").finish().unwrap();
+                track.finish().unwrap();
+            });
+            assert_eq!(events, [sent("1", 1), sent("2", 2)]);
+        }
+    }
+
+    #[test]
+    fn an_open_group_gets_its_patches_after_the_track_is_finished() {
+        let snapshots = layout(DataKind::Json, DataMode::Snapshot, None);
+        let events = read_live(snapshots, async |track| {
+            let mut last = open_group(&track, 0, r#"{"a":1}"#);
+            track.finish().unwrap();
+            sleep(PAUSE).await;
+            let late = moq_net::Timestamp::from_micros(1).unwrap();
+            last.write_frame(late, Bytes::from(r#"{"b":2}"#)).unwrap();
+            last.finish().unwrap();
+        });
+        assert_eq!(events, [sent(r#"{"a":1}"#, 0), sent(r#"{"a":1,"b":2}"#, 1)]);
+    }
+
+    #[test]
     fn a_failed_patch_does_not_lose_the_document_before_it() {
         let filler = format!(r#""{}""#, "x".repeat(LARGE - 100));
         let good = r#"{"good":true}"#;
@@ -1503,6 +1575,61 @@ mod tests {
         });
         let set = |value: &str| Sent(value.to_owned(), None);
         assert_eq!(events, [set("a"), Dropped, set("c")]);
+    }
+
+    #[test]
+    fn a_klv_group_that_expires_without_a_value_is_reported() {
+        let (track, _) = track();
+        let subscriber = track.subscribe(
+            Subscription::default()
+                .with_start(Some(Position::group(0)))
+                .with_max_age(Duration::ZERO),
+        );
+        let mut events = Vec::new();
+        let sink = Sink::new(&mut events);
+
+        runtime().block_on(async {
+            let write = async {
+                open_group(&track, 0, "\0a").finish().unwrap();
+                let info = moq_net::group::Info { sequence: 1 };
+                let _stalled = track.create_group(info).unwrap();
+                sleep(PAUSE).await;
+                open_group(&track, 2, "\0c").finish().unwrap();
+                sleep(PAUSE).await;
+                track.finish().unwrap();
+            };
+            let read = super::read(subscriber, klv(false), sink, Duration::ZERO);
+            let (result, ()) = tokio::join!(read, write);
+            assert!(result.is_ok());
+        });
+        let set = |value: &str| Sent(value.to_owned(), None);
+        assert_eq!(events, [set("a"), Dropped, set("c")]);
+    }
+
+    #[test]
+    fn a_klv_group_that_fails_after_its_value_loses_nothing() {
+        let events = read_live(klv(false), async |track| {
+            let first = open_group(&track, 0, "\0a");
+            sleep(PAUSE).await;
+            first.abort(moq_net::Error::Cancel).unwrap();
+            open_group(&track, 1, "\0b").finish().unwrap();
+            track.finish().unwrap();
+        });
+        assert_eq!(events, ["a", "b"].map(|set| Sent(set.to_owned(), None)));
+    }
+
+    #[test]
+    fn a_klv_group_that_is_created_again_after_a_loss_is_delivered() {
+        let events = read_live(klv(false), async |track| {
+            let info = moq_net::group::Info { sequence: 0 };
+            let lost = track.create_group(info).unwrap();
+            sleep(PAUSE).await;
+            lost.abort(moq_net::Error::Cancel).unwrap();
+            sleep(PAUSE).await;
+            open_group(&track, 0, "\0a").finish().unwrap();
+            track.finish().unwrap();
+        });
+        assert_eq!(events, [Dropped, Sent("a".to_owned(), None)]);
     }
 
     #[test]

@@ -155,7 +155,8 @@ impl TryFrom<Fields> for DataTrackFormat {
     type Error = Unsupported;
 
     fn try_from(fields: Fields) -> Result<Self, Unsupported> {
-        if let Some(broadcast) = fields.broadcast {
+        // An empty reference names the broadcast of the catalog itself.
+        if let Some(broadcast) = fields.broadcast.filter(|path| !path.is_empty()) {
             return Err(Unsupported::Broadcast(clip(broadcast.to_string())));
         }
 
