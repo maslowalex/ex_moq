@@ -305,7 +305,9 @@ defmodule ExMoQ.Native do
       keyframe? :: boolean()}`
         for every received frame.
         A data track sends its decoded values this way, with `keyframe?` always `true`.
-        The timestamp is `nil` only for KLV whose MPEG-TS source has no PTS.
+        The timestamp is `nil` only for KLV whose time on the wire is zero. `moq import ts`
+        writes zero for a PES packet without a PTS while its track has no time yet.
+        After that, such a packet gets the time that the track has reached.
         One KLV value holds all the KLV sets of one PES packet.
         The rate of a data track has a limit, see "Rate limit" below.
     * `{:moq_data_dropped, token(), reason :: String.t()}`

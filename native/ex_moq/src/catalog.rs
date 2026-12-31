@@ -333,7 +333,7 @@ mod tests {
             else {
                 panic!("expected a supported entry");
             };
-            assert_eq!(wire, Wire::Klv { au_cells });
+            assert_eq!(wire, Wire::Pes { au_cells });
             assert_eq!(format.kind, DataKind::Binary);
             assert_eq!(format.mode, DataMode::Snapshot);
             assert_eq!(format.content_type.unwrap(), "application/smpte336m");

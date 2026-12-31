@@ -10,8 +10,8 @@ use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::data_track::{DataKind, DataMode, DataTrackFormat, Wire, check_json};
-use crate::klv;
 use crate::messages::{self, PidDead, Token};
+use crate::pes;
 
 use super::TrackError;
 
@@ -586,13 +586,13 @@ impl Unpacker {
 /// Decodes self-contained values, which at most share a DEFLATE window.
 enum ValueDecoder {
     Plain { unpacker: Unpacker, kind: DataKind },
-    Klv { au_cells: bool, max_payload: usize },
+    Pes { au_cells: bool, max_payload: usize },
 }
 
 impl ValueDecoder {
     fn new(layout: &Layout) -> Self {
         match layout.wire {
-            Wire::Klv { au_cells } => Self::Klv {
+            Wire::Pes { au_cells } => Self::Pes {
                 au_cells,
                 max_payload: layout.max_payload,
             },
@@ -611,7 +611,7 @@ impl ValueDecoder {
                 kind: DataKind::Binary,
             } => 0,
             Self::Plain { unpacker, .. } => unpacker.most(payload),
-            Self::Klv { .. } => payload.len(),
+            Self::Pes { .. } => payload.len(),
         }
     }
 
@@ -626,12 +626,12 @@ impl ValueDecoder {
         } = frame;
 
         let value = match self {
-            Self::Klv {
+            Self::Pes {
                 au_cells,
                 max_payload,
             } => {
                 *done = payload.len();
-                return klv::decode(payload, *au_cells, *max_payload)
+                return pes::decode(payload, *au_cells, *max_payload)
                     .map(|unit| Decoded {
                         value: unit.value,
                         timestamp: unit.timestamp,
@@ -1008,7 +1008,7 @@ mod tests {
     fn klv(au_cells: bool) -> Layout {
         let mut layout = layout(DataKind::Binary, DataMode::Snapshot, None);
         layout.format.content_type = Some("application/smpte336m".to_owned());
-        layout.wire = Wire::Klv { au_cells };
+        layout.wire = Wire::Pes { au_cells };
         layout
     }
 

@@ -9,7 +9,7 @@ use rustler::{Encoder, Env, NifStruct, NifTaggedEnum, NifUnitEnum, Term};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::klv;
+use crate::pes;
 
 /// Data values are tiny and useless when late, so they go out with captions, ahead of media.
 pub(crate) const DEFAULT_PRIORITY: u8 = hang::catalog::PRIORITY.text;
@@ -93,8 +93,9 @@ pub(crate) enum Unsupported {
 pub(crate) enum Wire {
     /// One frame is one value, as the `json` and `binary` sections define it.
     Value,
-    /// One frame is one PES of KLV, behind the timestamp of hang's legacy container.
-    Klv { au_cells: bool },
+    /// One frame is one PES payload, behind the timestamp of hang's legacy container.
+    /// Only a PES stream of KLV is read this way.
+    Pes { au_cells: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -252,8 +253,8 @@ fn read_verbatim(name: &str, entry: Value) -> Result<(DataTrackFormat, Wire), Un
         content_type: Some(KLV_MIME.to_owned()),
         extra: "{}".to_owned(),
     };
-    let au_cells = verbatim.stream_type == klv::AU_CELL_STREAM_TYPE;
-    Ok((format, Wire::Klv { au_cells }))
+    let au_cells = verbatim.stream_type == pes::AU_CELL_STREAM_TYPE;
+    Ok((format, Wire::Pes { au_cells }))
 }
 
 /// Newer catalogs can name a track apart from its key. No peer does yet, so that is not followed.
