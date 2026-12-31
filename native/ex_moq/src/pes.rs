@@ -1,4 +1,7 @@
-//! KLV metadata that `moq import ts` carries undecoded from an MPEG-TS source.
+//! Unwraps a PES payload that `moq import ts` carries undecoded from an MPEG-TS source.
+//!
+//! No KLV is parsed here. This removes the two wrappers around the KLV sets: the timestamp of
+//! hang's legacy container, and the headers of the metadata AU cells. The sets pass as bytes.
 
 use bytes::{Bytes, BytesMut};
 use hang::moq_net;
@@ -16,7 +19,8 @@ const COMPLETE_CELL: u8 = 0b11;
 #[derive(Debug, PartialEq)]
 pub(crate) struct Unit {
     pub(crate) value: Bytes,
-    /// `None` when the source PES had no PTS. `moq import ts` writes zero for it.
+    /// `None` when the frame has the time zero. `moq import ts` writes zero for a PES without
+    /// a PTS only while its track has no time yet. Later it writes the end of the track so far.
     pub(crate) timestamp: Option<moq_net::Timestamp>,
     /// Why a part of the PES is missing from `value`.
     pub(crate) defect: Option<&'static str>,

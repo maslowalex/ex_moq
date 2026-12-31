@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
 use std::time::Duration;
 
@@ -6,23 +6,33 @@ use bytes::Bytes;
 use hang::moq_net;
 use rustler::{LocalPid, OwnedEnv};
 use serde_json::Value;
-use tokio::task::yield_now;
+use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::data_track::{DataKind, DataMode, DataTrackFormat, Wire, check_json};
-use crate::klv;
 use crate::messages::{self, PidDead, Token};
+use crate::pes;
 
 use super::TrackError;
 
-/// The decoded bytes that one subscription can deliver at once.
+/// The bytes that one subscription can decode, and the bytes that it can deliver, at once.
 const BURST: usize = 4 * 1024 * 1024;
 
-/// The decoded bytes that it can deliver in each second after that.
+/// The bytes that it can decode, and deliver, in each second after that.
 const BYTES_PER_SECOND: usize = 1024 * 1024;
 
 /// What a message costs in addition to its value, so that tiny values are not free.
 const MESSAGE_COST: usize = 256;
+
+/// The most decoded bytes to work on in a thread of the runtime. To parse this much JSON takes
+/// about 100 us, and to hand the work to a blocking thread takes about 10 us.
+const INLINE: usize = 16 * 1024;
+
+/// The most bytes that DEFLATE can make of one byte.
+const DEFLATE_RATIO: usize = 1032;
+
+/// The number of KLV groups to remember, so that a repeated one is not delivered again.
+const REMEMBERED_GROUPS: usize = 1024;
 
 /// How to turn the frames of a data track into values.
 pub(super) struct Layout {
@@ -38,7 +48,7 @@ pub(super) struct Layout {
 /// timestamp nor the values that a newer one supersedes. Their decoders are.
 ///
 /// All sessions share one tokio runtime, and reading a cached frame never returns the thread
-/// to it. So each reader yields before each frame.
+/// to it. So each reader yields before each frame, and long work goes through `offload`.
 pub(super) async fn run_subscription(
     token: Token,
     pid: LocalPid,
@@ -63,85 +73,243 @@ async fn read(
     sink: Sink<impl Output>,
     patience: Duration,
 ) -> Result<(), TrackError> {
-    match layout.format.mode {
-        DataMode::Snapshot if layout.format.is_klv() => {
+    match (layout.format.mode, layout.format.kind) {
+        (DataMode::Snapshot, _) if layout.format.is_klv() => {
             read_sets(subscriber, layout, sink, patience).await
         }
-        DataMode::Snapshot => read_snapshots(subscriber, layout, sink).await,
-        DataMode::Stream => read_log(subscriber, layout, sink).await,
+        (DataMode::Snapshot, DataKind::Json) => {
+            read_snapshots::<DocumentDecoder>(subscriber, layout, sink).await
+        }
+        (DataMode::Snapshot, DataKind::Binary) => {
+            read_snapshots::<LatestValue>(subscriber, layout, sink).await
+        }
+        (DataMode::Stream, _) => read_log(subscriber, layout, sink).await,
     }
 }
 
 /// Every group restarts from a complete value, so a group that cannot be read costs only itself.
 ///
-/// While the budget is used up, a newer value replaces the one that waits.
-async fn read_snapshots(
+/// While the delivery budget is used up, a newer value replaces the one that waits.
+/// While the work budget is used up, a newer group replaces the current one before it is decoded.
+///
+/// The frames that already arrived are read first, as far as the budgets allow. But a group that
+/// has none and is still open gives way to a newer group, because its end can be late or never come.
+async fn read_snapshots<D: SnapshotDecoder>(
     subscriber: moq_net::track::Subscriber,
     layout: Layout,
     mut sink: Sink<impl Output>,
 ) -> Result<(), TrackError> {
     let mut track = subscriber.ordered();
-    let mut newest: Option<Result<Decoded, Oversized>> = None;
+    let mut track_open = true;
+    let mut work = Budget::new();
+    let mut state = Snapshots::<D> {
+        current: None,
+        waiting: None,
+    };
 
-    loop {
-        let next = tokio::select! {
+    while track_open || state.current.is_some() {
+        yield_now().await;
+
+        // The order matters. A newer group comes last, so all that is already here and that the
+        // budgets allow is delivered first.
+        let frame = tokio::select! {
             biased;
-            () = sink.budget.ready(), if newest.is_some() => {
-                if sink.emit(newest.take()).is_break() {
+            () = sink.budget.ready(), if state.has_value() => {
+                let value = state.take_value().await?;
+                if sink.emit(value).is_break() {
                     return Ok(());
                 }
                 continue;
             }
-            next = track.next_group() => next,
-        };
-        let mut group = match next {
-            Ok(Some(group)) => group,
-            end => {
-                let _ = sink.emit(newest);
-                return Ok(end.map(|_| ())?);
-            }
-        };
-        let mut decoder = GroupDecoder::new(&layout);
-
-        loop {
-            yield_now().await;
-            let frame = tokio::select! {
-                biased;
-                () = sink.budget.ready(), if newest.is_some() || decoder.unprinted.is_some() => {
-                    if sink.emit(decoder.document().or(newest.take())).is_break() {
-                        return Ok(());
+            frame = state.next_frame(&work) => frame,
+            next = track.next_group(), if track_open => {
+                match next {
+                    Ok(Some(group)) => state.enter(group, D::new(&layout)),
+                    Ok(None) => track_open = false,
+                    Err(error) => {
+                        let _ = sink.emit(state.take_value().await?);
+                        return Err(error.into());
                     }
-                    continue;
                 }
-                frame = group.read_frame() => frame,
-            };
-            // An error is a lost group. If the track itself failed, `next_group` reports it.
-            let Ok(Some(frame)) = frame else {
-                break;
-            };
+                continue;
+            }
+        };
 
-            let (sent, group_lost) = match decoder.apply(frame) {
-                Ok(None) => continue,
-                Ok(Some(value)) => {
-                    newest = Some(Ok(value));
-                    continue;
-                }
-                Err(DecodeError::Record(reason)) => (sink.drop_value(reason), false),
-                Err(DecodeError::Group(reason)) => (sink.drop_value(reason), true),
-            };
-            if sent.is_break() {
-                return Ok(());
-            }
-            if group_lost {
-                break;
-            }
+        // An error is a lost group. If the track itself failed, `next_group` reports it.
+        let Ok(Some(frame)) = frame else {
+            state.leave();
+            continue;
+        };
+        let (reason, group_lost) = match state.apply(frame, &mut work).await? {
+            Ok(()) => continue,
+            Err(DecodeError::Record(reason)) => (reason, false),
+            Err(DecodeError::Group(reason)) => (reason, true),
+        };
+        if sink.drop_value(reason).is_break() {
+            return Ok(());
         }
+        if group_lost {
+            state.leave();
+        }
+    }
 
-        newest = decoder.document().or(newest);
+    let _ = sink.emit(state.take_value().await?);
+    Ok(())
+}
+
+/// The group that is read, and the newest value that did not go out yet.
+struct Snapshots<D> {
+    current: Option<Current<D>>,
+    /// Holds a value of an older group, until `current` has one.
+    waiting: Option<D>,
+}
+
+struct Current<D> {
+    group: moq_net::group::Consumer,
+    /// The next frame, while the budget does not allow to decode it.
+    frame: Option<moq_net::frame::Frame>,
+    decoder: D,
+}
+
+impl<D: SnapshotDecoder> Snapshots<D> {
+    fn has_value(&self) -> bool {
+        self.waiting.is_some()
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|current| current.decoder.has_value())
+    }
+
+    /// Resolves when the next frame is here and the budget allows to decode it, or when the group
+    /// ends, which needs no budget. Without a group it never resolves.
+    ///
+    /// It can be dropped at any time, because the frame stays in `current`.
+    async fn next_frame(
+        &mut self,
+        work: &Budget,
+    ) -> Result<Option<moq_net::frame::Frame>, moq_net::Error> {
+        let Some(current) = &mut self.current else {
+            return std::future::pending().await;
+        };
+        if current.frame.is_none() {
+            current.frame = current.group.read_frame().await?;
+        }
+        if current.frame.is_some() {
+            work.ready().await;
+        }
+        Ok(current.frame.take())
+    }
+
+    fn enter(&mut self, group: moq_net::group::Consumer, decoder: D) {
+        self.leave();
+        self.current = Some(Current {
+            group,
+            frame: None,
+            decoder,
+        });
+    }
+
+    fn leave(&mut self) {
+        let Some(Current { decoder, .. }) = self.current.take() else {
+            return;
+        };
+        match decoder.has_value() {
+            true => self.wait_with(Some(decoder)),
+            false => discard(decoder),
+        }
+    }
+
+    fn wait_with(&mut self, decoder: Option<D>) {
+        if let Some(replaced) = std::mem::replace(&mut self.waiting, decoder) {
+            discard(replaced);
+        }
+    }
+
+    async fn apply(
+        &mut self,
+        frame: moq_net::frame::Frame,
+        work: &mut Budget,
+    ) -> Result<Result<(), DecodeError>, TrackError> {
+        let Some(Current { group, decoder, .. }) = self.current.take() else {
+            return Ok(Ok(()));
+        };
+        let most = decoder.most_work(&frame.payload);
+        let (decoder, (applied, done)) = offload(decoder, most, move |decoder| {
+            let mut done = 0;
+            (decoder.apply(frame, &mut done), done)
+        })
+        .await?;
+        work.charge(done);
+
+        if decoder.has_value() {
+            self.wait_with(None);
+        }
+        self.current = Some(Current {
+            group,
+            frame: None,
+            decoder,
+        });
+        Ok(applied)
+    }
+
+    async fn take_value(&mut self) -> Result<Option<Result<Decoded, Oversized>>, TrackError> {
+        let newest = self.current.take_if(|current| current.decoder.has_value());
+        if let Some(Current {
+            group,
+            frame,
+            decoder,
+        }) = newest
+        {
+            let size = decoder.size();
+            let (decoder, value) = offload(decoder, size, D::take_value).await?;
+            self.current = Some(Current {
+                group,
+                frame,
+                decoder,
+            });
+            return Ok(value);
+        }
+        let Some(decoder) = self.waiting.take() else {
+            return Ok(None);
+        };
+        let size = decoder.size();
+        let (decoder, value) = offload(decoder, size, D::take_value).await?;
+        discard(decoder);
+        Ok(value)
+    }
+}
+
+/// Runs a step of a decoder that works on `size` bytes. If they are many, it runs on a blocking
+/// thread, because the sessions share the threads of the runtime.
+///
+/// The decoder moves to that thread and back. If this future is dropped in between, the decoder
+/// is lost, so it must not be a branch of a `select!`.
+async fn offload<D: Send + 'static, T: Send + 'static>(
+    mut decoder: D,
+    size: usize,
+    step: impl FnOnce(&mut D) -> T + Send + 'static,
+) -> Result<(D, T), TrackError> {
+    let run = move || {
+        let result = step(&mut decoder);
+        (decoder, result)
+    };
+    match size > INLINE {
+        true => spawn_blocking(run).await.map_err(TrackError::Panicked),
+        false => Ok(run()),
+    }
+}
+
+/// To free a large document takes almost as long as to print it.
+fn discard(decoder: impl SnapshotDecoder) {
+    if decoder.size() > INLINE {
+        spawn_blocking(move || drop(decoder));
     }
 }
 
 /// Reads KLV. A set does not replace the one before it, so no group is skipped for being late.
+///
+/// Each group holds one value, so a group that ends without any is a lost value. An error after
+/// the value loses nothing.
 async fn read_sets(
     subscriber: moq_net::track::Subscriber,
     layout: Layout,
@@ -153,19 +321,35 @@ async fn read_sets(
         next: 0,
         early: BTreeMap::new(),
         patience,
+        delivered: VecDeque::new(),
     };
+    let mut work = Budget::new();
 
     while let Some(mut group) = groups.next_group().await? {
-        let mut decoder = GroupDecoder::new(&layout);
+        let mut decoder = ValueDecoder::new(&layout);
+        let mut empty = true;
 
         loop {
             yield_now().await;
             sink.budget.ready().await;
-            let Ok(Some(frame)) = group.read_frame().await else {
-                break;
+            let frame = match group.read_frame().await {
+                Ok(Some(frame)) => frame,
+                end if empty => {
+                    if sink.drop_value(lost_group(end.err())).is_break() {
+                        return Ok(());
+                    }
+                    break;
+                }
+                _ => break,
             };
+            if empty {
+                groups.remember(group.sequence);
+                empty = false;
+            }
 
-            let (sent, group_lost) = match decoder.decode(frame) {
+            let decoded;
+            (decoder, decoded) = decoder.offload(frame, &mut work).await?;
+            let (sent, group_lost) = match decoded {
                 Ok(value) => (sink.deliver(value), false),
                 Err(DecodeError::Record(reason)) => (sink.drop_value(reason), false),
                 Err(DecodeError::Group(reason)) => (sink.drop_value(reason), true),
@@ -182,6 +366,14 @@ async fn read_sets(
     Ok(())
 }
 
+/// `moq_net` gives no error for an open group that is older than `max_age`. It ends the group.
+fn lost_group(error: Option<moq_net::Error>) -> String {
+    match error {
+        Some(error) => format!("group lost: {error}"),
+        None => "group ended without a value".to_owned(),
+    }
+}
+
 /// The groups of a track in the order of their sequence.
 ///
 /// Each group has its own stream, and streams can overtake each other. The groups behind a gap
@@ -194,6 +386,8 @@ struct InSequence {
     /// It is `None` when `patience` is longer than the clock can count.
     early: BTreeMap<u64, (Option<Instant>, moq_net::group::Consumer)>,
     patience: Duration,
+    /// The last groups that gave a frame. A group that was lost before that can still come again.
+    delivered: VecDeque<u64>,
 }
 
 impl InSequence {
@@ -214,6 +408,8 @@ impl InSequence {
                 }
             };
             match received {
+                // A publisher or a relay can create an aborted group again.
+                Ok(Some(group)) if self.delivered.contains(&group.sequence) => {}
                 Ok(Some(group)) => {
                     let deadline = Instant::now().checked_add(self.patience);
                     self.early.insert(group.sequence, (deadline, group));
@@ -226,6 +422,13 @@ impl InSequence {
                 }
             }
         }
+    }
+
+    fn remember(&mut self, sequence: u64) {
+        if self.delivered.len() == REMEMBERED_GROUPS {
+            self.delivered.pop_front();
+        }
+        self.delivered.push_back(sequence);
     }
 
     fn take_first(&mut self) -> Option<moq_net::group::Consumer> {
@@ -247,7 +450,8 @@ async fn read_log(
     let Some(mut group) = track.recv_group().await? else {
         return Ok(());
     };
-    let mut decoder = GroupDecoder::new(&layout);
+    let mut decoder = ValueDecoder::new(&layout);
+    let mut work = Budget::new();
     let mut track_open = true;
 
     loop {
@@ -279,7 +483,9 @@ async fn read_log(
             continue;
         };
 
-        let sent = match decoder.decode(frame) {
+        let decoded;
+        (decoder, decoded) = decoder.offload(frame, &mut work).await?;
+        let sent = match decoded {
             Ok(value) => sink.deliver(value),
             Err(DecodeError::Record(reason)) => sink.drop_value(reason),
             Err(DecodeError::Group(reason)) => return Err(TrackError::Undecodable(reason)),
@@ -326,102 +532,106 @@ struct Oversized {
     limit: usize,
 }
 
-struct GroupDecoder {
-    encoding: Encoding,
+fn check_size(value: Bytes, limit: usize) -> Result<Bytes, Oversized> {
+    match value.len() > limit {
+        true => Err(Oversized {
+            size: value.len(),
+            limit,
+        }),
+        false => Ok(value),
+    }
+}
+
+/// Undoes the compression of one group. Its frames share a DEFLATE window.
+struct Unpacker {
+    flate: Option<moq_flate::Decoder>,
     max_payload: usize,
-    /// The time of the newest frame of a document that was not printed since.
-    unprinted: Option<moq_net::Timestamp>,
 }
 
-enum Encoding {
-    /// A document followed by merge patches.
-    Document {
-        decoder: Box<moq_json::snapshot::Decoder<Value>>,
-        started: bool,
-    },
-    /// Self-contained values that at most share a DEFLATE window.
-    Values {
-        flate: Option<moq_flate::Decoder>,
-        kind: DataKind,
-    },
-    Klv {
-        au_cells: bool,
-    },
-}
-
-impl GroupDecoder {
+impl Unpacker {
     fn new(layout: &Layout) -> Self {
         let max_payload = layout.max_payload;
         let deflate = layout.format.compression.is_some();
-
-        let encoding = match (layout.wire, layout.format.kind, layout.format.mode) {
-            (Wire::Klv { au_cells }, _, _) => Encoding::Klv { au_cells },
-            (Wire::Value, DataKind::Json, DataMode::Snapshot) => {
-                let mut config = moq_json::snapshot::consumer::Config::default();
-                config.max_size = Some(max_payload);
-                config.compression = match deflate {
-                    true => moq_json::Compression::Deflate,
-                    false => moq_json::Compression::None,
-                };
-                Encoding::Document {
-                    decoder: Box::new(moq_json::snapshot::Decoder::new(config)),
-                    started: false,
-                }
-            }
-            (Wire::Value, kind, _) => Encoding::Values {
-                flate: deflate.then(|| moq_flate::Decoder::with_max_frame_size(max_payload as u64)),
-                kind,
-            },
-        };
-
         Self {
-            encoding,
+            flate: deflate.then(|| moq_flate::Decoder::with_max_frame_size(max_payload as u64)),
             max_payload,
-            unprinted: None,
         }
     }
 
-    /// Takes in one frame of a snapshot track.
-    ///
-    /// A document gives no value here. To print it costs its full size, however small the patch
-    /// is, so `document` does that when the value can go out.
-    fn apply(&mut self, frame: moq_net::frame::Frame) -> Result<Option<Decoded>, DecodeError> {
-        let Encoding::Document { decoder, started } = &mut self.encoding else {
-            return self.decode(frame).map(Some);
-        };
-        let applied = match std::mem::replace(started, true) {
-            false => decoder.snapshot(&frame.payload),
-            true => decoder.delta(&frame.payload),
-        };
-        applied.map_err(|e| DecodeError::Group(e.to_string()))?;
-        self.unprinted = Some(frame.timestamp);
-        Ok(None)
+    /// The most bytes that `payload` can become.
+    fn most(&self, payload: &Bytes) -> usize {
+        match self.flate {
+            Some(_) => payload
+                .len()
+                .saturating_mul(DEFLATE_RATIO)
+                .min(self.max_payload),
+            None => payload.len(),
+        }
     }
 
-    /// The document, if it changed since the last call.
-    fn document(&mut self) -> Option<Result<Decoded, Oversized>> {
-        let timestamp = self.unprinted.take()?;
-        let Encoding::Document { decoder, .. } = &self.encoding else {
-            return None;
+    /// Sets `done` to the bytes that it decompressed.
+    fn unpack(&mut self, payload: Bytes, done: &mut usize) -> Result<Bytes, DecodeError> {
+        let most = self.most(&payload);
+        let Some(flate) = &mut self.flate else {
+            return check_size(payload, self.max_payload)
+                .map_err(|e| DecodeError::Record(e.to_string()));
         };
-        let value = Bytes::from(decoder.value()?.to_string());
+        let value = flate.frame(&payload);
+        // It is not known how far a failed frame came.
+        *done = value.as_ref().map_or(most, Bytes::len);
+        value.map_err(|e| DecodeError::Group(e.to_string()))
+    }
+}
 
-        // The decoder limits the text it reads. A number can print longer than it was.
-        Some(self.check_size(value).map(|value| Decoded {
-            value,
-            timestamp: Some(timestamp),
-            defect: None,
-        }))
+/// Decodes self-contained values, which at most share a DEFLATE window.
+enum ValueDecoder {
+    Plain { unpacker: Unpacker, kind: DataKind },
+    Pes { au_cells: bool, max_payload: usize },
+}
+
+impl ValueDecoder {
+    fn new(layout: &Layout) -> Self {
+        match layout.wire {
+            Wire::Pes { au_cells } => Self::Pes {
+                au_cells,
+                max_payload: layout.max_payload,
+            },
+            Wire::Value => Self::Plain {
+                unpacker: Unpacker::new(layout),
+                kind: layout.format.kind,
+            },
+        }
     }
 
-    fn decode(&mut self, frame: moq_net::frame::Frame) -> Result<Decoded, DecodeError> {
+    /// The most bytes that `decode` can work on. A plain binary value needs no work.
+    fn most_work(&self, payload: &Bytes) -> usize {
+        match self {
+            Self::Plain {
+                unpacker: Unpacker { flate: None, .. },
+                kind: DataKind::Binary,
+            } => 0,
+            Self::Plain { unpacker, .. } => unpacker.most(payload),
+            Self::Pes { .. } => payload.len(),
+        }
+    }
+
+    /// Sets `done` to the bytes that it worked on, also if it fails.
+    fn decode(
+        &mut self,
+        frame: moq_net::frame::Frame,
+        done: &mut usize,
+    ) -> Result<Decoded, DecodeError> {
         let moq_net::frame::Frame {
             timestamp, payload, ..
         } = frame;
 
-        let value = match &mut self.encoding {
-            Encoding::Klv { au_cells } => {
-                return klv::decode(payload, *au_cells, self.max_payload)
+        let value = match self {
+            Self::Pes {
+                au_cells,
+                max_payload,
+            } => {
+                *done = payload.len();
+                return pes::decode(payload, *au_cells, *max_payload)
                     .map(|unit| Decoded {
                         value: unit.value,
                         timestamp: unit.timestamp,
@@ -429,24 +639,20 @@ impl GroupDecoder {
                     })
                     .map_err(DecodeError::Record);
             }
-            Encoding::Document { .. } => unreachable!("a document goes through `apply`"),
-            Encoding::Values {
-                flate: Some(flate), ..
-            } => flate
-                .frame(&payload)
-                .map_err(|e| DecodeError::Group(e.to_string()))?,
-            Encoding::Values { flate: None, .. } => self
-                .check_size(payload)
-                .map_err(|e| DecodeError::Record(e.to_string()))?,
+            Self::Plain {
+                unpacker,
+                kind: DataKind::Binary,
+            } => unpacker.unpack(payload, done)?,
+            Self::Plain {
+                unpacker,
+                kind: DataKind::Json,
+            } => {
+                let value = unpacker.unpack(payload, done)?;
+                *done = value.len();
+                check_json(&value).map_err(DecodeError::Record)?;
+                value
+            }
         };
-
-        if let Encoding::Values {
-            kind: DataKind::Json,
-            ..
-        } = self.encoding
-        {
-            check_json(&value).map_err(DecodeError::Record)?;
-        }
 
         Ok(Decoded {
             value,
@@ -455,15 +661,173 @@ impl GroupDecoder {
         })
     }
 
-    fn check_size(&self, value: Bytes) -> Result<Bytes, Oversized> {
-        match value.len() > self.max_payload {
-            true => Err(Oversized {
-                size: value.len(),
-                limit: self.max_payload,
-            }),
-            false => Ok(value),
+    /// Waits until the budget allows the work, then runs `decode` through `offload`.
+    async fn offload(
+        self,
+        frame: moq_net::frame::Frame,
+        work: &mut Budget,
+    ) -> Result<(Self, Result<Decoded, DecodeError>), TrackError> {
+        work.ready().await;
+        let most = self.most_work(&frame.payload);
+        let (decoder, (decoded, done)) = offload(self, most, move |decoder| {
+            let mut done = 0;
+            (decoder.decode(frame, &mut done), done)
+        })
+        .await?;
+        work.charge(done);
+        Ok((decoder, decoded))
+    }
+}
+
+/// Decodes one group of a track on which a newer value replaces the one before it.
+trait SnapshotDecoder: Send + Sized + 'static {
+    fn new(layout: &Layout) -> Self;
+
+    /// The most bytes that `apply` can work on.
+    fn most_work(&self, payload: &Bytes) -> usize;
+
+    /// Takes in one frame, and sets `done` to the bytes that it worked on, also if it fails.
+    /// A frame that cannot be read does not replace the value before it.
+    fn apply(&mut self, frame: moq_net::frame::Frame, done: &mut usize) -> Result<(), DecodeError>;
+
+    /// Whether there is a value that `take_value` did not return yet.
+    fn has_value(&self) -> bool;
+
+    fn take_value(&mut self) -> Option<Result<Decoded, Oversized>>;
+
+    /// About how many bytes `take_value` and a drop work on.
+    fn size(&self) -> usize;
+}
+
+/// A group in which each frame is a complete value.
+struct LatestValue {
+    decoder: ValueDecoder,
+    value: Option<Decoded>,
+}
+
+impl SnapshotDecoder for LatestValue {
+    fn new(layout: &Layout) -> Self {
+        Self {
+            decoder: ValueDecoder::new(layout),
+            value: None,
         }
     }
+
+    fn most_work(&self, payload: &Bytes) -> usize {
+        self.decoder.most_work(payload)
+    }
+
+    fn apply(&mut self, frame: moq_net::frame::Frame, done: &mut usize) -> Result<(), DecodeError> {
+        self.value = Some(self.decoder.decode(frame, done)?);
+        Ok(())
+    }
+
+    fn has_value(&self) -> bool {
+        self.value.is_some()
+    }
+
+    fn take_value(&mut self) -> Option<Result<Decoded, Oversized>> {
+        self.value.take().map(Ok)
+    }
+
+    fn size(&self) -> usize {
+        0
+    }
+}
+
+/// A group that holds a JSON document, followed by merge patches of it.
+///
+/// To print the document costs its full size, however small a patch is. So only `take_value`
+/// does that, when the value can go out.
+struct DocumentDecoder {
+    unpacker: Unpacker,
+    document: Box<moq_json::snapshot::Decoder<Value>>,
+    started: bool,
+    /// The time of the newest frame of a document that was not printed since.
+    unprinted: Option<moq_net::Timestamp>,
+    /// The size of all the text that was applied.
+    size: usize,
+}
+
+impl SnapshotDecoder for DocumentDecoder {
+    fn new(layout: &Layout) -> Self {
+        Self {
+            unpacker: Unpacker::new(layout),
+            document: Box::new(plain_document(layout.max_payload)),
+            started: false,
+            unprinted: None,
+            size: 0,
+        }
+    }
+
+    fn most_work(&self, payload: &Bytes) -> usize {
+        self.unpacker.most(payload)
+    }
+
+    /// No error is a `DecodeError::Record`, because every patch needs the ones before it.
+    fn apply(&mut self, frame: moq_net::frame::Frame, done: &mut usize) -> Result<(), DecodeError> {
+        let lost = |e: moq_json::Error| DecodeError::Group(e.to_string());
+
+        let text = match self.unpacker.unpack(frame.payload, done) {
+            Ok(text) => text,
+            Err(DecodeError::Record(reason) | DecodeError::Group(reason)) => {
+                return Err(DecodeError::Group(reason));
+            }
+        };
+        *done = text.len();
+
+        match std::mem::replace(&mut self.started, true) {
+            false => self.document.snapshot(&text).map_err(lost)?,
+            true => {
+                if self.unprinted.is_some() {
+                    check_patch(&text).map_err(lost)?;
+                }
+                // It clears the document if it fails.
+                self.unprinted = None;
+                self.document.delta(&text).map_err(lost)?;
+            }
+        }
+        self.size = self.size.saturating_add(text.len());
+        self.unprinted = Some(frame.timestamp);
+        Ok(())
+    }
+
+    fn has_value(&self) -> bool {
+        self.unprinted.is_some()
+    }
+
+    fn take_value(&mut self) -> Option<Result<Decoded, Oversized>> {
+        let timestamp = self.unprinted.take()?;
+        let value = Bytes::from(self.document.value()?.to_string());
+
+        // The decoder limits the text it reads. A number can print longer than it was.
+        Some(
+            check_size(value, self.unpacker.max_payload).map(|value| Decoded {
+                value,
+                timestamp: Some(timestamp),
+                defect: None,
+            }),
+        )
+    }
+
+    fn size(&self) -> usize {
+        self.size
+    }
+}
+
+/// A decoder for text that is not compressed. `Unpacker` does that before, to know the size.
+fn plain_document(max_size: usize) -> moq_json::snapshot::Decoder<Value> {
+    let mut config = moq_json::snapshot::consumer::Config::default();
+    config.max_size = Some(max_size);
+    moq_json::snapshot::Decoder::new(config)
+}
+
+/// Tries a patch on an empty document. A patch that cannot be read clears the document that it
+/// is applied to, and a good value can still wait there.
+fn check_patch(text: &[u8]) -> Result<(), moq_json::Error> {
+    let mut empty = plain_document(usize::MAX);
+    empty.snapshot(b"{}")?;
+    empty.delta(text)
 }
 
 /// Where the values of a subscription go.
@@ -506,8 +870,11 @@ fn flow(sent: Result<(), PidDead>) -> ControlFlow<()> {
     }
 }
 
-/// Limits the decoded bytes that go out. A few bytes on the wire can decode to a large value,
-/// and the mailbox of a slow process has no limit of its own.
+/// Limits the bytes of one subscription. A few bytes on the wire can decode to a large value.
+///
+/// One budget is for the values that go out, because the mailbox of a slow process has no limit
+/// of its own. The other one is for the work to decode, because rejected and replaced values
+/// never go out.
 struct Budget {
     /// When the complete burst is available again. The later this is, the less is left.
     full_at: Instant,
@@ -520,7 +887,7 @@ impl Budget {
         }
     }
 
-    /// Resolves when the next value can go out, whatever its size is.
+    /// Resolves when there is something left for the next value, whatever its size is.
     async fn ready(&self) {
         let debt = self.full_at.saturating_duration_since(Instant::now());
         let wait = debt.saturating_sub(Self::refill_time(BURST));
@@ -641,7 +1008,7 @@ mod tests {
     fn klv(au_cells: bool) -> Layout {
         let mut layout = layout(DataKind::Binary, DataMode::Snapshot, None);
         layout.format.content_type = Some("application/smpte336m".to_owned());
-        layout.wire = Wire::Klv { au_cells };
+        layout.wire = Wire::Pes { au_cells };
         layout
     }
 
@@ -978,5 +1345,303 @@ mod tests {
         let sets = [0, 2, 3, 1].map(|n| Sent(n.to_string(), None));
         let pause = PATIENCE * 2 / 3;
         assert_eq!(read_overtaken(klv(false), &[0, 2, 3, 1], pause), sets);
+    }
+
+    const PAUSE: Duration = Duration::from_millis(20);
+
+    /// Opens a group that holds one frame. The time of the frame is `sequence`, in microseconds.
+    fn open_group(
+        track: &Producer,
+        sequence: u64,
+        value: &'static str,
+    ) -> moq_net::group::Producer {
+        let info = moq_net::group::Info { sequence };
+        let mut group = track.create_group(info).unwrap();
+        let at = moq_net::Timestamp::from_micros(sequence).unwrap();
+        group.write_frame(at, Bytes::from(value)).unwrap();
+        group
+    }
+
+    /// Reads a track while `write` fills it.
+    fn read_live(layout: Layout, write: impl AsyncFnOnce(Producer)) -> Vec<Event> {
+        let (track, subscriber) = track();
+        let mut events = Vec::new();
+        let sink = Sink::new(&mut events);
+
+        runtime().block_on(async {
+            let read = super::read(subscriber, layout, sink, PATIENCE);
+            let (result, ()) = tokio::join!(read, write(track));
+            assert!(result.is_ok());
+        });
+        events
+    }
+
+    #[test]
+    fn a_newer_snapshot_does_not_wait_for_an_open_group() {
+        let snapshots = layout(DataKind::Json, DataMode::Snapshot, None);
+        let events = read_live(snapshots, async |track| {
+            let mut stalled = open_group(&track, 0, "0");
+            sleep(PAUSE).await;
+            open_group(&track, 1, "1").finish().unwrap();
+            sleep(PAUSE).await;
+
+            let late = moq_net::Timestamp::from_micros(2).unwrap();
+            stalled.write_frame(late, Bytes::from("2")).unwrap();
+            stalled.finish().unwrap();
+            track.finish().unwrap();
+        });
+        assert_eq!(events, [sent("0", 0), sent("1", 1)]);
+    }
+
+    #[test]
+    fn a_newer_snapshot_replaces_a_group_without_any_frame() {
+        for kind in [DataKind::Json, DataKind::Binary] {
+            let snapshots = layout(kind, DataMode::Snapshot, None);
+            let events = read_live(snapshots, async |track| {
+                let info = moq_net::group::Info { sequence: 0 };
+                let _stalled = track.create_group(info).unwrap();
+                sleep(PAUSE).await;
+                open_group(&track, 1, "1").finish().unwrap();
+                sleep(PAUSE).await;
+                open_group(&track, 2, "2").finish().unwrap();
+                track.finish().unwrap();
+            });
+            assert_eq!(events, [sent("1", 1), sent("2", 2)]);
+        }
+    }
+
+    #[test]
+    fn an_open_group_gets_its_patches_after_the_track_is_finished() {
+        let snapshots = layout(DataKind::Json, DataMode::Snapshot, None);
+        let events = read_live(snapshots, async |track| {
+            let mut last = open_group(&track, 0, r#"{"a":1}"#);
+            track.finish().unwrap();
+            sleep(PAUSE).await;
+            let late = moq_net::Timestamp::from_micros(1).unwrap();
+            last.write_frame(late, Bytes::from(r#"{"b":2}"#)).unwrap();
+            last.finish().unwrap();
+        });
+        assert_eq!(events, [sent(r#"{"a":1}"#, 0), sent(r#"{"a":1,"b":2}"#, 1)]);
+    }
+
+    #[test]
+    fn a_failed_patch_does_not_lose_the_document_before_it() {
+        let filler = format!(r#""{}""#, "x".repeat(LARGE - 100));
+        let good = r#"{"good":true}"#;
+        let mut groups = vec![vec![filler.as_str()]; BURST / LARGE + 2];
+        groups.push(vec![good, "{nope"]);
+
+        let large = Layout {
+            max_payload: LARGE,
+            ..layout(DataKind::Json, DataMode::Snapshot, None)
+        };
+        let (events, result) = read(large, &groups);
+        assert!(result.is_ok());
+        assert!(events.contains(&sent(good, 0)));
+    }
+
+    #[test]
+    fn a_document_waits_unchanged_while_bad_patches_arrive() {
+        let frame = |text: &str, micros| moq_net::frame::Frame {
+            timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+            payload: Bytes::copy_from_slice(text.as_bytes()),
+        };
+        let long = "1".repeat(LIMIT + 1);
+
+        for bad in ["{nope", "", "1e999", r#"{"b":1,"b":2}"#, &long] {
+            let mut decoder =
+                DocumentDecoder::new(&layout(DataKind::Json, DataMode::Snapshot, None));
+            decoder.apply(frame(r#"{"a":1}"#, 0), &mut 0).unwrap();
+            decoder.apply(frame(r#"{"a":2}"#, 1), &mut 0).unwrap();
+
+            let failed = decoder.apply(frame(bad, 2), &mut 0);
+            assert!(matches!(failed, Err(DecodeError::Group(_))));
+            let waiting = decoder.take_value().unwrap().unwrap();
+            assert_eq!(waiting.value, r#"{"a":2}"#);
+            assert_eq!(waiting.timestamp.unwrap().as_micros(), 1);
+        }
+    }
+
+    #[test]
+    fn rejected_snapshots_are_not_free_and_do_not_hold_the_newest_one() {
+        let unterminated = format!("\"{}", "x".repeat(LARGE - 1));
+        let bad = deflated(&[&unterminated]);
+        let mut groups = vec![bad; 4 * BURST / LARGE];
+        groups.push(deflated(&[r#"{"good":true}"#]));
+
+        let large = Layout {
+            max_payload: LARGE,
+            ..layout(
+                DataKind::Json,
+                DataMode::Snapshot,
+                Some(DataCompression::Deflate),
+            )
+        };
+        let started = Instant::now();
+        let (events, result) = read(large, &groups);
+
+        assert!(result.is_ok());
+        assert_eq!(events, [Dropped, sent(r#"{"good":true}"#, 0)]);
+        // The newest one waits until the budget has room again, but not for the 12 s that all of
+        // them would take.
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Budget::refill_time(LARGE), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_used_up_budget_does_not_delay_the_end_of_a_track() {
+        let document = format!(r#""{}""#, "x".repeat(BURST - 2));
+        let large = Layout {
+            max_payload: BURST,
+            ..layout(
+                DataKind::Json,
+                DataMode::Snapshot,
+                Some(DataCompression::Deflate),
+            )
+        };
+        let started = Instant::now();
+        let (events, result) = read(large, &vec![deflated(&[&document]); 2]);
+
+        assert!(result.is_ok());
+        assert_eq!(size_of(&events), 2 * BURST);
+        // The budget has room again after 4 s.
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_large_document_does_not_hold_the_thread() {
+        let document = format!("[{}0]", "0,".repeat(BURST / 4));
+        for mode in [DataMode::Snapshot, DataMode::Stream] {
+            let large = Layout {
+                max_payload: BURST,
+                ..layout(DataKind::Json, mode, Some(DataCompression::Deflate))
+            };
+            let (track, subscriber) = track();
+            let mut group = track.append_group().unwrap();
+            for frame in deflated(&[&document]) {
+                group.write_frame(moq_net::Timestamp::ZERO, frame).unwrap();
+            }
+            group.finish().unwrap();
+            track.finish().unwrap();
+
+            let turns = runtime().block_on(async {
+                let sink = Sink::new(Discard);
+                let reader = tokio::spawn(super::read(subscriber, large, sink, PATIENCE));
+                let mut turns = 0;
+                while !reader.is_finished() {
+                    yield_now().await;
+                    turns += 1;
+                }
+                assert!(reader.await.unwrap().is_ok());
+                turns
+            });
+            // On the thread of the runtime, the reader takes only one turn for each step.
+            assert!(turns > 100, "{mode:?} left {turns} turns");
+        }
+    }
+
+    #[test]
+    fn rejected_values_are_not_free() {
+        let unterminated = format!("\"{}", "x".repeat(LARGE - 1));
+        let log = deflated(&vec![unterminated.as_str(); BURST / LARGE + 3]);
+        let large = Layout {
+            max_payload: LARGE,
+            ..layout(
+                DataKind::Json,
+                DataMode::Stream,
+                Some(DataCompression::Deflate),
+            )
+        };
+
+        let started = Instant::now();
+        let (events, result) = read(large, &[log]);
+
+        assert!(result.is_ok());
+        assert_eq!(events, [Dropped]);
+        assert!(started.elapsed() >= Budget::refill_time(2 * LARGE));
+    }
+
+    #[test]
+    fn a_lost_klv_group_is_reported() {
+        let events = read_live(klv(false), async |track| {
+            open_group(&track, 0, "\0a").finish().unwrap();
+            let info = moq_net::group::Info { sequence: 1 };
+            let lost = track.create_group(info).unwrap();
+            sleep(PAUSE).await;
+            lost.abort(moq_net::Error::Cancel).unwrap();
+            open_group(&track, 2, "\0c").finish().unwrap();
+            track.finish().unwrap();
+        });
+        let set = |value: &str| Sent(value.to_owned(), None);
+        assert_eq!(events, [set("a"), Dropped, set("c")]);
+    }
+
+    #[test]
+    fn a_klv_group_that_expires_without_a_value_is_reported() {
+        let (track, _) = track();
+        let subscriber = track.subscribe(
+            Subscription::default()
+                .with_start(Some(Position::group(0)))
+                .with_max_age(Duration::ZERO),
+        );
+        let mut events = Vec::new();
+        let sink = Sink::new(&mut events);
+
+        runtime().block_on(async {
+            let write = async {
+                open_group(&track, 0, "\0a").finish().unwrap();
+                let info = moq_net::group::Info { sequence: 1 };
+                let _stalled = track.create_group(info).unwrap();
+                sleep(PAUSE).await;
+                open_group(&track, 2, "\0c").finish().unwrap();
+                sleep(PAUSE).await;
+                track.finish().unwrap();
+            };
+            let read = super::read(subscriber, klv(false), sink, Duration::ZERO);
+            let (result, ()) = tokio::join!(read, write);
+            assert!(result.is_ok());
+        });
+        let set = |value: &str| Sent(value.to_owned(), None);
+        assert_eq!(events, [set("a"), Dropped, set("c")]);
+    }
+
+    #[test]
+    fn a_klv_group_that_fails_after_its_value_loses_nothing() {
+        let events = read_live(klv(false), async |track| {
+            let first = open_group(&track, 0, "\0a");
+            sleep(PAUSE).await;
+            first.abort(moq_net::Error::Cancel).unwrap();
+            open_group(&track, 1, "\0b").finish().unwrap();
+            track.finish().unwrap();
+        });
+        assert_eq!(events, ["a", "b"].map(|set| Sent(set.to_owned(), None)));
+    }
+
+    #[test]
+    fn a_klv_group_that_is_created_again_after_a_loss_is_delivered() {
+        let events = read_live(klv(false), async |track| {
+            let info = moq_net::group::Info { sequence: 0 };
+            let lost = track.create_group(info).unwrap();
+            sleep(PAUSE).await;
+            lost.abort(moq_net::Error::Cancel).unwrap();
+            sleep(PAUSE).await;
+            open_group(&track, 0, "\0a").finish().unwrap();
+            track.finish().unwrap();
+        });
+        assert_eq!(events, [Dropped, Sent("a".to_owned(), None)]);
+    }
+
+    #[test]
+    fn a_klv_group_that_is_created_again_is_delivered_once() {
+        let events = read_live(klv(false), async |track| {
+            let first = open_group(&track, 0, "\0a");
+            sleep(PAUSE).await;
+            first.abort(moq_net::Error::Cancel).unwrap();
+            open_group(&track, 0, "\0a").finish().unwrap();
+            open_group(&track, 1, "\0b").finish().unwrap();
+            track.finish().unwrap();
+        });
+        assert_eq!(events, ["a", "b"].map(|set| Sent(set.to_owned(), None)));
     }
 }

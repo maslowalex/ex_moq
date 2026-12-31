@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -5,9 +6,10 @@ use hang::catalog::{BinaryConfig, Compression, JsonConfig, Mode};
 use hang::moq_net;
 use moq_mux::container::ts;
 use rustler::{Encoder, Env, NifStruct, NifTaggedEnum, NifUnitEnum, Term};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::klv;
+use crate::pes;
 
 /// Data values are tiny and useless when late, so they go out with captions, ahead of media.
 pub(crate) const DEFAULT_PRIORITY: u8 = hang::catalog::PRIORITY.text;
@@ -91,8 +93,9 @@ pub(crate) enum Unsupported {
 pub(crate) enum Wire {
     /// One frame is one value, as the `json` and `binary` sections define it.
     Value,
-    /// One frame is one PES of KLV, behind the timestamp of hang's legacy container.
-    Klv { au_cells: bool },
+    /// One frame is one PES payload, behind the timestamp of hang's legacy container.
+    /// Only a PES stream of KLV is read this way.
+    Pes { au_cells: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -153,7 +156,8 @@ impl TryFrom<Fields> for DataTrackFormat {
     type Error = Unsupported;
 
     fn try_from(fields: Fields) -> Result<Self, Unsupported> {
-        if let Some(broadcast) = fields.broadcast {
+        // An empty reference names the broadcast of the catalog itself.
+        if let Some(broadcast) = fields.broadcast.filter(|path| !path.is_empty()) {
             return Err(Unsupported::Broadcast(clip(broadcast.to_string())));
         }
 
@@ -249,8 +253,8 @@ fn read_verbatim(name: &str, entry: Value) -> Result<(DataTrackFormat, Wire), Un
         content_type: Some(KLV_MIME.to_owned()),
         extra: "{}".to_owned(),
     };
-    let au_cells = verbatim.stream_type == klv::AU_CELL_STREAM_TYPE;
-    Ok((format, Wire::Klv { au_cells }))
+    let au_cells = verbatim.stream_type == pes::AU_CELL_STREAM_TYPE;
+    Ok((format, Wire::Pes { au_cells }))
 }
 
 /// Newer catalogs can name a track apart from its key. No peer does yet, so that is not followed.
@@ -417,7 +421,7 @@ fn deflate_bound(payload: usize) -> u64 {
 /// A live data track. JSON and binary tracks share one wire format: the payload is the frame.
 ///
 /// A JSON snapshot is written as one full document per group and never as merge-patch deltas,
-/// so a subscriber can start at any group and the document keeps its bytes.
+/// so a subscriber can start at any group. The consumer prints the document again.
 ///
 /// The writer has its own lock, so that compressing a value never holds up the media,
 /// which shares the lock of the whole producer.
@@ -497,11 +501,67 @@ impl DataTrack {
 
 /// Refuses what a stock reader refuses, so that no hop republishes a document the next one drops.
 ///
-/// Only a parse to `Value` finds nesting over 128 levels and numbers that no `f64` can hold.
+/// It refuses exactly what a parse to `Value` refuses, also nesting over 128 levels and numbers
+/// that no `f64` can hold. But it builds no tree, which can take 25 times the size of the text.
 pub(crate) fn check_json(payload: &[u8]) -> Result<(), String> {
-    serde_json::from_slice::<Value>(payload)
+    serde_json::from_slice::<Checked>(payload)
         .map(drop)
         .map_err(|e| e.to_string())
+}
+
+/// A JSON value that was read completely and not kept.
+///
+/// `serde::de::IgnoredAny` is not enough: `serde_json` skips the content without these checks.
+struct Checked;
+
+impl<'de> Deserialize<'de> for Checked {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(CheckedVisitor)
+    }
+}
+
+struct CheckedVisitor;
+
+impl<'de> Visitor<'de> for CheckedVisitor {
+    type Value = Checked;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Checked, A::Error> {
+        while items.next_element::<Checked>()?.is_some() {}
+        Ok(Checked)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Checked, A::Error> {
+        while members.next_entry::<Checked, Checked>()?.is_some() {}
+        Ok(Checked)
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +596,37 @@ mod tests {
         }
         for document in [&b"1e300"[..], b"null", b" {\"a\": [1.50]} "] {
             assert!(check_json(document).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_json_check_agrees_with_a_parse() {
+        let nested = [127, 128, 129].map(nested);
+        let documents = [
+            &b"-0"[..],
+            b"01",
+            b"1.",
+            b"18446744073709551616",
+            b"-1e999",
+            b"1e-999",
+            b"[1,]",
+            b"{1:2}",
+            br#"{"a":1,"a":2}"#,
+            br#"{"a":1e999}"#,
+            br#"{"a" 1}"#,
+            br#""\ud800""#,
+            br#""\ud83d\ude00""#,
+            b"\"\x01\"",
+            b"\xef\xbb\xbf1",
+            b"nul",
+        ];
+        for document in documents
+            .into_iter()
+            .chain(nested.iter().map(Vec::as_slice))
+        {
+            let parsed = serde_json::from_slice::<Value>(document);
+            let expected = parsed.map(drop).map_err(|e| e.to_string());
+            assert_eq!(check_json(document), expected);
         }
     }
 

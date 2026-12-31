@@ -333,7 +333,7 @@ mod tests {
             else {
                 panic!("expected a supported entry");
             };
-            assert_eq!(wire, Wire::Klv { au_cells });
+            assert_eq!(wire, Wire::Pes { au_cells });
             assert_eq!(format.kind, DataKind::Binary);
             assert_eq!(format.mode, DataMode::Snapshot);
             assert_eq!(format.content_type.unwrap(), "application/smpte336m");
@@ -463,6 +463,22 @@ mod tests {
         assert_eq!(
             split_typed(media).data["t"],
             supported(DataKind::Json, None, "{}")
+        );
+    }
+
+    #[test]
+    fn an_empty_reference_names_the_same_broadcast() {
+        assert_eq!(
+            entry("json", json!({"mode": "snapshot", "broadcast": ""})),
+            supported(DataKind::Json, None, "{}")
+        );
+    }
+
+    #[test]
+    fn a_reference_to_the_parent_is_another_broadcast() {
+        assert_eq!(
+            entry("json", json!({"mode": "snapshot", "broadcast": "."})),
+            unsupported(Unsupported::Broadcast(".".to_owned()))
         );
     }
 }
